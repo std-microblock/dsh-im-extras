@@ -114,7 +114,12 @@ export function applyTools(ctx: Context, im: ImApi, library: StickerLibrary, hos
           })
         }
         if (row === undefined) throw new ImError('unavailable', 'No enabled sticker matches; try other tags or none.')
-        const result = await host.send(chat, row, { session: record.sessionId, operationId: operationId(record.sessionId, exec.callId) })
+        // sticker-router-send: unattributed (active message) without a writable grant — same path as the automatic sticker.
+        const publish = boundChats(im, record, true).has(chat)
+        const result = await host.send(chat, row, {
+          ...publish ? { session: record.sessionId } : {},
+          operationId: operationId(record.sessionId, exec.callId),
+        })
         return {
           status: result.status,
           sticker: stickerLabel(row),
@@ -232,7 +237,10 @@ function boundChats(im: ImApi, record: ImSessionRecord, writable: boolean): Set<
 
 /** The chat a tool call addresses: the named one, else the trigger's, else the home binding's. */
 function targetChat(im: ImApi, record: ImSessionRecord, named: string | undefined, writable = true): ImChatKey {
-  const allowed = boundChats(im, record, writable)
+  // sticker-router-send: a read-only binding (a dispatch Router) may not publish *with its session*, but the sticker library is
+  // the bot's own voice and the Router is who talks in the chat. A bound read-only chat is accepted here; the send
+  // below then drops the session attribution instead of failing.
+  const allowed = boundChats(im, record, false)
   const chat = named ?? im.sessions.trigger(record.sessionId)?.chat.key ?? record.bindings.find(binding => binding.home)?.chat
     ?? record.bindings[0]?.chat
   if (chat === undefined) throw new ImError('access', 'This session is bound to no chat.')
