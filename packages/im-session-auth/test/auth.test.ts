@@ -66,6 +66,14 @@ function fakeHarness() {
       tools.set(def.name, { def, opts })
       return () => { tools.delete(def.name) }
     },
+    include: (source: { get: (name: string, scope?: object) => any; getAll: (scope?: object) => readonly any[] }) => {
+      const names: string[] = []
+      for (const def of source.getAll()) {
+        names.push(def.name)
+        tools.set(def.name, { def, opts: { when: ({ agent }: { agent: object }) => source.get(def.name, agent) !== undefined } })
+      }
+      return () => { for (const name of names) tools.delete(name) }
+    },
   }
 
   const systemPrompt = {

@@ -10,7 +10,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ImError } from '@deepseek-ai/dsh-im'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
-  defineTool, type ParameterSchemaSpec, type ToolActivationContext, type ValueSchemaSpec,
+  defineTool, type ParameterSchemaSpec, type ToolDefinition, type ToolRegistry, type ValueSchemaSpec,
 } from '@deepseek-ai/dsh-tools'
 import type { SessionAclView } from './api.ts'
 import type { SessionAuthHost } from './host.ts'
@@ -83,61 +83,66 @@ export const AUTH_TOOLS = ['grant_session_access', 'revoke_session_access', 'get
  */
 export function applyTools(tools: Context['tools'], host: SessionAuthHost): () => void {
   const render = (_args: unknown, value: unknown): ContentBlock[] => [{ type: 'text', text: JSON.stringify(value) }]
-  const whenTask = ({ agent }: ToolActivationContext): boolean => host.isTaskAgent(agent)
-  const disposers: (() => void)[] = []
+  const isTaskScope = (scope: object): boolean => {
+    if (!('session' in scope) || typeof (scope as { session?: { id?: unknown } }).session?.id !== 'string') return false
+    return host.isTaskAgent(scope as Agent)
+  }
 
-  disposers.push(tools.register(defineTool({
-    name: 'grant_session_access',
-    description: 'Grant one or more users interactive access to this exclusive task session (and share its active '
-      + 'capabilities with them). Only callable during a turn triggered by an already-authorized human member '
-      + '(or the requester if the session is not exclusive yet, which also claims exclusivity for them). '
-      + 'Pass each user\'s platform user id (from message mentions or im_members).',
-    parameters: {
-      users: {
-        type: 'array',
-        required: true,
-        description: 'Users to authorize for this session.',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            id: { type: 'string', required: true, description: 'Platform user id, as message mentions and im_members report it.' },
-            name: { type: 'string', description: 'Optional display name.' },
+  const definitions: readonly ToolDefinition[] = [
+    defineTool({
+      name: 'grant_session_access',
+      description: 'Grant one or more users interactive access to this exclusive task session (and share its active '
+        + 'capabilities with them). Only callable during a turn triggered by an already-authorized human member '
+        + '(or the requester if the session is not exclusive yet, which also claims exclusivity for them). '
+        + 'Pass each user\'s platform user id (from message mentions or im_members).',
+      parameters: {
+        users: {
+          type: 'array',
+          required: true,
+          description: 'Users to authorize for this session.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', required: true, description: 'Platform user id, as message mentions and im_members report it.' },
+              name: { type: 'string', description: 'Optional display name.' },
+            },
           },
         },
-      },
-    } satisfies ParameterSchemaSpec,
-    output: { schema: aclOutput, render },
-    execute: (args, exec) => run(() => host.grantUsers(exec.agent, args.users)),
-  }), { when: whenTask }))
+      } satisfies ParameterSchemaSpec,
+      output: { schema: aclOutput, render },
+      execute: (args, exec) => run(() => host.grantUsers(exec.agent, args.users)),
+    }),
+    defineTool({
+      name: 'revoke_session_access',
+      description: 'Remove one or more collaborators from this exclusive task session. The session owner cannot be removed.',
+      parameters: {
+        userIds: {
+          type: 'array',
+          required: true,
+          description: 'Platform user ids of the collaborators to remove.',
+          items: { type: 'string' },
+        },
+      } satisfies ParameterSchemaSpec,
+      output: { schema: aclOutput, render },
+      execute: (args, exec) => run(() => host.revokeUsers(exec.agent, args.userIds)),
+    }),
+    defineTool({
+      name: 'get_session_access',
+      description: 'Inspect the current exclusivity owner, allowed collaborators, and capability grants of this session.',
+      parameters: {} satisfies ParameterSchemaSpec,
+      output: { schema: aclOutput, render },
+      isConcurrencySafe: () => true,
+      execute: (_args, exec) => run(() => Promise.resolve(host.sessionAccessOf(exec.agent as Agent | undefined))),
+    }),
+  ]
 
-  disposers.push(tools.register(defineTool({
-    name: 'revoke_session_access',
-    description: 'Remove one or more collaborators from this exclusive task session. The session owner cannot be removed.',
-    parameters: {
-      userIds: {
-        type: 'array',
-        required: true,
-        description: 'Platform user ids of the collaborators to remove.',
-        items: { type: 'string' },
-      },
-    } satisfies ParameterSchemaSpec,
-    output: { schema: aclOutput, render },
-    execute: (args, exec) => run(() => host.revokeUsers(exec.agent, args.userIds)),
-  }), { when: whenTask }))
-
-  disposers.push(tools.register(defineTool({
-    name: 'get_session_access',
-    description: 'Inspect the current exclusivity owner, allowed collaborators, and capability grants of this session.',
-    parameters: {} satisfies ParameterSchemaSpec,
-    output: { schema: aclOutput, render },
-    isConcurrencySafe: () => true,
-    execute: (_args, exec) => run(() => Promise.resolve(host.sessionAccessOf(exec.agent as Agent | undefined))),
-  }), { when: whenTask }))
-
-  return () => {
-    for (const dispose of disposers) dispose()
+  const byName = new Map(definitions.map(def => [def.name, def]))
+  const source: Pick<ToolRegistry, 'get' | 'getAll'> = {
+    get: (name, scope) => (scope !== undefined && !isTaskScope(scope) ? undefined : byName.get(name)),
+    getAll: scope => (scope !== undefined && !isTaskScope(scope) ? [] : definitions),
   }
+  return tools.include(source)
 }
 
 interface ToolSessionAcl {

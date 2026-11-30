@@ -11,7 +11,7 @@ import {
   type ImCheckEvent, type ImMessageEvent, type ImMessageKey, type ImOutcome, type ImSelectEvent, type ImSessionRecord,
 } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { ToolActivationContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import type {
   AcquireOutcome, AllowedUser, AutoGrantedCapability, CapabilityAcquireContext, CapabilityProvider, GrantStatus,
   ImSessionAuth, RequestCapabilitiesInput, RequestCapabilitiesResult, SessionAclView,
@@ -808,12 +808,18 @@ export class SessionAuthHost implements ImSessionAuth {
     const tools = this.toolsRegistry
     if (tools === undefined || provider.tools === undefined || provider.tools.length === 0) return
     if (this.toolDisposers.has(provider.id)) return
-    const list = provider.tools.map(definition =>
-      tools.register(definition, { when: ({ agent }: ToolActivationContext) => this.hasActiveGrant(agent, provider.id) }),
-    )
-    this.toolDisposers.set(provider.id, () => {
-      for (const dispose of list) dispose()
-    })
+    const definitions: readonly ToolDefinition[] = provider.tools
+    const byName = new Map(definitions.map(def => [def.name, def]))
+    const isActive = (scope: object): boolean => {
+      if (!('session' in scope) || typeof (scope as { session?: { id?: unknown } }).session?.id !== 'string') return false
+      return this.hasActiveGrant(scope as Agent, provider.id)
+    }
+    const source: Pick<ToolRegistry, 'get' | 'getAll'> = {
+      get: (name, scope) => (scope !== undefined && !isActive(scope) ? undefined : byName.get(name)),
+      getAll: scope => (scope !== undefined && !isActive(scope) ? [] : definitions),
+    }
+    const dispose = tools.include(source)
+    this.toolDisposers.set(provider.id, dispose)
   }
 
   private async beforeStep(agent: Agent, signal: AbortSignal): Promise<void> {
