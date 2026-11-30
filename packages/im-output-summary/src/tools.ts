@@ -33,7 +33,8 @@ export const GUIDANCE = [
   '# Staying silent (no_output)',
   '',
   'Every turn of this session publishes one message in the chat by itself: the card that opens at its first tool call,',
-  'then your answer. `no_output` turns that off for the rest of the turn — but only from the moment it is called.',
+  'then your answer. `no_output` turns that off for all remaining steps of the turn — unless a new incoming message',
+  'arrives mid-turn and re-enables output for that new message.',
   '',
   'The rule is about ordering, not about the work: a turn that should leave the chat untouched makes `no_output` its',
   '**first tool call**. Alone, or in the same batch as the turn\'s other first calls — both are fine, as long as it is',
@@ -44,6 +45,10 @@ export const GUIDANCE = [
   'person is waiting for. When a silent turn still has to say something, publish it deliberately with `im_send` or',
   '`im_send_card`.',
 ].join('\n')
+
+/** Reminder returned by `no_output` so the model does not assume later text in the same turn will still be published. */
+const SILENT_NOTE = 'Automatic chat output is disabled for all remaining steps of this turn unless a new incoming '
+  + 'message arrives. Any text you write will not be sent to the chat; use im_send or im_send_card if you still need to speak.'
 
 /** A refused call, as the tool reports it. */
 const errorValue = {
@@ -68,6 +73,11 @@ const output = {
         required: true,
         description: 'A message this turn had already published was withdrawn from the chat.',
       },
+      note: {
+        type: 'string',
+        required: true,
+        description: 'Reminder of what stays suppressed for the rest of this turn.',
+      },
     },
   }, errorValue],
 } as const satisfies ValueSchemaSpec
@@ -87,19 +97,24 @@ function render(_args: unknown, value: unknown): ContentBlock[] {
 export function applyNoOutputTool(ctx: Context, im: ImApi, renderer: SummaryRenderer): () => void {
   return ctx.tools.register(defineTool({
     name: NO_OUTPUT_TOOL,
-    description: 'Publish nothing for the rest of this turn: no card, no answer. The turn\'s first tool call is what '
-      + 'opens the card, so a turn that must stay out of the chat makes no_output that first call — alone, or in the '
-      + 'same batch as the turn\'s other first calls, but never behind them. Called later it still withdraws the card '
-      + 'the turn already showed, but the chat saw it appear and disappear. A turn with an answer to give never calls '
-      + 'it: publish that with im_send or im_send_card when the turn is meant to speak instead.',
+    description: 'Publish nothing for the rest of this turn: no card, no answer (unless a new incoming message arrives '
+      + 'mid-turn and re-enables output for it). The turn\'s first tool call is what opens the card, so a turn that '
+      + 'must stay out of the chat makes no_output that first call — alone, or in the same batch as the turn\'s other '
+      + 'first calls, but never behind them. Called later it still withdraws the card the turn already showed, but the '
+      + 'chat saw it appear and disappear. A turn with an answer to give never calls it: publish that with im_send or '
+      + 'im_send_card when the turn is meant to speak instead.',
     parameters: {} satisfies ParameterSchemaSpec,
     output: { schema: output, render },
     execute: async (_args, exec) => {
       const agent = exec.agent
       const record = agent === undefined ? undefined : im.sessions.get(agent.session.id)
       // A subagent (or any session this host does not run) publishes no turn of its own: it is silent already.
-      if (record === undefined) return { status: 'silent' as const, withdrawn: false }
-      return { status: 'silent' as const, withdrawn: await renderer.silence(record.sessionId) }
+      if (record === undefined) return { status: 'silent' as const, withdrawn: false, note: SILENT_NOTE }
+      return {
+        status: 'silent' as const,
+        withdrawn: await renderer.silence(record.sessionId),
+        note: SILENT_NOTE,
+      }
     },
   }))
 }

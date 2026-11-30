@@ -48,6 +48,8 @@ disappear. Anything such a turn must say goes out through `im_send` / `im_send_c
 
 The tool is registered when the host has a tool registry, next to a prompt section (`tool:no-output`) telling
 the model when to reach for it. A silenced turn still shows the working reaction: the message is not the only signal.
+If a fresh external input (such as a steered IM message) enters the same turn after `no_output`, output automatically
+re-enables for the new work while keeping earlier silenced segments hidden.
 
 ## Contributions: `im/streaming-message`
 

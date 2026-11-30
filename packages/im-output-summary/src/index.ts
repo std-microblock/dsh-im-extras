@@ -77,6 +77,9 @@ export const name = 'output-summary'
 /** The IM host whose renderer registry this plugin registers into, and the services the progress summaries use. */
 export const inject = ['im', 'llm', 'sessions']
 
+/** External `user/message` source kinds that start fresh user-facing work and re-enable a `no_output`-silenced turn. */
+const UNSILENCE_SOURCES = new Set(['im', 'user', 'schedule', 'self-notify', 'agent-message'])
+
 /**
  * Register the summary renderer, its progress summarizer and the `no_output` tool.
  * @param ctx - context carrying `im`, `llm`, and `sessions`.
@@ -98,6 +101,15 @@ export function apply(ctx: Context, config: SummaryConfig): void {
     () => ctx.get('imAuth') !== undefined,
     handles)
   ctx.effect(() => ctx.im.outputs.register(renderer))
+  // If a fresh external input (such as a steered IM message) enters an already-silenced turn mid-flight, re-enable
+  // output so the new request's answer is not silently swallowed by an earlier `no_output` call.
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'user/message') return
+    const kind = event.data.source?.kind
+    if (typeof kind === 'string' && UNSILENCE_SOURCES.has(kind)) {
+      renderer.unsilence(session.id)
+    }
+  })
   // When an IM auto-resume plugin gives up after repeated restarts, close any lingering "restarting" card in place.
   ctx.on('im/auto-resume-exhausted' as never, ((event: { sessionId: SessionId; chat?: ImChatKey }) => {
     if (!event?.sessionId || !event.chat) {

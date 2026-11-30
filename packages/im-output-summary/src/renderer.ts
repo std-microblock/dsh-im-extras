@@ -150,6 +150,15 @@ export class SummaryRenderer implements ImOutputRenderer {
   }
 
   /**
+   * Re-enable output on a silenced turn after a new external input (such as a steered IM message) arrives mid-turn.
+   * @param sessionId - the hosted session.
+   * @returns whether an active silenced turn was re-enabled.
+   */
+  unsilence(sessionId: SessionId): boolean {
+    return this.turns.get(sessionId)?.unsilence() ?? false
+  }
+
+  /**
    * Record who pressed the stop control of a turn, so its closing footer names them instead of saying only that the
    * turn was stopped. Clicks on other messages and other controls are ignored.
    * @param click - the button click as the IM host reports it.
@@ -179,10 +188,16 @@ class SummaryTurn implements ImTurnOutput {
   /** Whether `stream.update()` was actually invoked during this turn (a live progress card went out). */
   private published = false
   private closed = false
-  /** `no_output` was called: the turn publishes nothing, from that moment on and at the end. */
+  /** `no_output` was called: the turn publishes nothing, from that moment on and at the end (until unsilenced). */
   private silent = false
   /** Whether the silencing call withdrew a message this turn had already published. */
   private withdrawn = false
+  /** Incremented whenever a silenced turn is unsilenced by a mid-turn steered message, fencing stale stream work. */
+  private epoch = 0
+  /** Segments before this index belonged to a silenced prefix and are hidden once unsilenced. */
+  private segmentOffset = 0
+  /** Timestamp when the turn was last unsilenced, used as the footer's elapsed start when valid. */
+  private visibleStartedAt: number | undefined
   /** Whoever pressed this turn's stop control, recorded before the turn ends. */
   private stopper: { id: string; name?: string } | undefined
   /** Latest activity, redrawn when a summary arrives between two activity changes. */
@@ -235,32 +250,38 @@ class SummaryTurn implements ImTurnOutput {
     this.release()
     if (this.closed) return
     this.closed = true
-    const sessionId = activity.session.sessionId
+    const view = this.visible(activity)
+    const sessionId = view.session.sessionId
     if (this.silent) {
       // A silenced turn leaves the chat as it found it: nothing is settled, no closing line is posted.
+      const dropped = answerOf(view).length
+      if (dropped > 0) {
+        this.logger?.info('IM output summary of session %s stayed silent via no_output (discarded %d answer chars)',
+          sessionId, dropped)
+      }
       this.handles?.clear(sessionId)
       this.unwatch?.()
       this.plan?.cards?.dispose()
       return
     }
-    if (activity.disposed) {
+    if (view.disposed) {
       // Graceful host shutdown/restart: keep the persisted handle so the next process resumes on this exact card,
       // and switch the card to a neutral "restarting" notice without a stop button.
       this.unwatch?.()
       const stream = this.ready === undefined ? undefined : await this.ready
-      const plan = this.plan ?? this.resolveFinalPlan(activity)
+      const plan = this.plan ?? this.resolveFinalPlan(view)
       plan.cards?.dispose()
       if (this.published && stream !== undefined && plan.editing) {
         if (stream.handle !== undefined) this.handles?.save(sessionId, this.io.chat, stream.handle)
-        const restarting = h('message', ...this.contribute('progress', activity, () => [
+        const restarting = h('message', ...this.contribute('progress', view, () => [
           h('small', plan.strings.restarting),
         ]))
-        await this.closeStream(stream, restarting, activity)
+        await this.closeStream(stream, restarting, view)
       }
       return
     }
     this.handles?.clear(sessionId)
-    const failure = activity.status === 'error' && activity.error !== undefined ? failureOf(activity.error) : undefined
+    const failure = view.status === 'error' && view.error !== undefined ? failureOf(view.error) : undefined
     const repeated = failure !== undefined && this.failures.get(sessionId) === failure
     if (failure === undefined) this.failures.delete(sessionId)
     else this.failures.set(sessionId, failure)
@@ -269,11 +290,11 @@ class SummaryTurn implements ImTurnOutput {
       // staying quiet, and only take the process card back to its collapsed state.
       this.unwatch?.()
       const stream = this.ready === undefined ? undefined : await this.ready
-      const plan = this.plan ?? this.resolveFinalPlan(activity)
+      const plan = this.plan ?? this.resolveFinalPlan(view)
       plan.cards?.dispose()
       if (this.published && stream !== undefined) {
-        const processChildren = plan.editing ? this.contribute('process', activity, () => []) : []
-        if (processChildren.length > 0) await this.closeStream(stream, h('message', ...processChildren), activity)
+        const processChildren = plan.editing ? this.contribute('process', view, () => []) : []
+        if (processChildren.length > 0) await this.closeStream(stream, h('message', ...processChildren), view)
         else await stream.abort({ recall: true, reason: 'repeated failure' })
       }
       this.logger?.info('IM output summary of session %s repeats the failure its chat already read; staying quiet', sessionId)
@@ -282,37 +303,37 @@ class SummaryTurn implements ImTurnOutput {
     const stream = this.ready === undefined ? undefined : await this.ready
     // The watch is installed once the stream settles, which may be after this turn ended.
     this.unwatch?.()
-    const plan = this.plan ?? this.resolveFinalPlan(activity)
+    const plan = this.plan ?? this.resolveFinalPlan(view)
     const cards = plan.cards
     if (cards !== undefined) {
       // A complete card block whose closing fence arrived in the last delta has to be started (and awaited) before the
       // final content is built; otherwise the settled message would keep its loading placeholder.
-      finalContent(activity, plan)
+      finalContent(view, plan)
       await cards.settle()
     }
-    const hasResultOrError = finalContent(activity, plan) !== undefined || activity.status === 'error'
+    const hasResultOrError = finalContent(view, plan) !== undefined || view.status === 'error'
     const hasStreamedCard = this.published && stream !== undefined && plan.editing
 
     if (hasResultOrError) {
       let processKept = false
-      const processChildren = hasStreamedCard ? this.contribute('process', activity, () => []) : []
+      const processChildren = hasStreamedCard ? this.contribute('process', view, () => []) : []
       if (hasStreamedCard && processChildren.length > 0) {
-        processKept = await this.closeStream(stream, h('message', ...processChildren), activity)
+        processKept = await this.closeStream(stream, h('message', ...processChildren), view)
       }
-      const settled = this.settled(activity, plan, processKept)
-      const outgoing = settled ?? this.closing(activity, plan, processKept)
+      const settled = this.settled(view, plan, processKept)
+      const outgoing = settled ?? this.closing(view, plan, processKept)
       const settleInStream = stream !== undefined && (!plan.editing || (this.published && processChildren.length === 0))
 
       if (cards !== undefined && settled !== undefined && cards.count > 0) {
-        const slotted = slottedContent(boundedAnswer(activity, plan.maxChars, plan.strings), plan,
-          footerLine(activity, plan))
+        const slotted = slottedContent(boundedAnswer(view, plan.maxChars, plan.strings), plan,
+          footerLine(view, plan))
         const result = settleInStream
-          ? await this.closeWith(stream, settled, activity)
+          ? await this.closeWith(stream, settled, view)
           : (await this.io.send(settled)).handle
         cards.dispose()
         if (result !== undefined && slotted !== undefined) {
           await cards.adopt(result, h('message',
-            ...this.contribute('settled', activity, () => slotted, { hasProcessMessage: processKept })))
+            ...this.contribute('settled', view, () => slotted, { hasProcessMessage: processKept })))
         }
         return
       }
@@ -320,17 +341,17 @@ class SummaryTurn implements ImTurnOutput {
       if (settleInStream) {
         // The full update carries the final answer and drops the stop button; a card whose turn ended must not keep
         // offering one, so a refused edit is retried once before the answer goes out as a plain message.
-        if (await this.closeStream(stream, outgoing, activity)) return
+        if (await this.closeStream(stream, outgoing, view)) return
       }
       await this.io.send(outgoing)
       return
     }
 
     cards?.dispose()
-    if (activity.status === 'cancelled') {
-      const closing = this.closing(activity, plan, false)
+    if (view.status === 'cancelled') {
+      const closing = this.closing(view, plan, false)
       if (stream !== undefined && (this.published || !plan.editing)) {
-        if (await this.closeStream(stream, closing, activity)) return
+        if (await this.closeStream(stream, closing, view)) return
       }
       await this.io.send(closing)
       return
@@ -338,35 +359,69 @@ class SummaryTurn implements ImTurnOutput {
 
     if (!this.published || stream === undefined) return
     if (plan.editing) {
-      const processChildren = this.contribute('process', activity, () => [])
+      const processChildren = this.contribute('process', view, () => [])
       if (processChildren.length > 0) {
-        await this.closeStream(stream, h('message', ...processChildren), activity)
+        await this.closeStream(stream, h('message', ...processChildren), view)
         return
       }
     }
     if (await stream.abort({ recall: true, reason: 'nothing to show' })) return
     this.logger?.warn('IM output summary of session %s published nothing and could not recall its progress message',
-      activity.session.sessionId)
+      view.session.sessionId)
     // A stopped or failed turn the chat watched still has to end audibly; a completed one that produced nothing stays
     // as quiet as its progress message was.
-    if (activity.status !== 'done') await this.io.send(this.closing(activity, plan))
+    if (view.status !== 'done') await this.io.send(this.closing(view, plan))
   }
 
   /**
    * Publish nothing for the rest of this turn (`no_output`), withdrawing what already went out.
-   * @returns whether a message this turn had published was withdrawn from the chat.
+   * @returns whether a message this turn had already published was withdrawn from the chat.
    */
   async silence(): Promise<boolean> {
     if (this.silent) return this.withdrawn
     this.silent = true
+    const epoch = this.epoch
     this.handles?.clear(this.latest.session.sessionId)
+    this.unwatch?.()
+    this.unwatch = undefined
     // A turn that has not published yet publishes nothing: there is no message to open and none to recall.
     const ready = this.ready
     if (ready === undefined) return false
     const stream = await ready
     if (stream === undefined) return false
-    this.withdrawn = await stream.abort({ recall: true, reason: 'no_output' })
-    return this.withdrawn
+    const withdrawn = await stream.abort({ recall: true, reason: 'no_output' })
+    if (this.epoch === epoch) this.withdrawn = withdrawn
+    return withdrawn
+  }
+
+  /**
+   * Re-enable output for a silenced turn when a fresh external input (for example a steered IM message) arrives
+   * mid-turn. Everything produced before that input stays hidden behind `segmentOffset`, and a fresh stream opens
+   * as needed for the new work.
+   * @returns whether a silenced turn was re-enabled.
+   */
+  unsilence(): boolean {
+    if (this.closed || !this.silent) return false
+    this.silent = false
+    this.epoch += 1
+    this.ready = undefined
+    this.plan?.cards?.dispose()
+    this.plan = undefined
+    this.published = false
+    this.withdrawn = false
+    this.unwatch?.()
+    this.unwatch = undefined
+    this.summary = undefined
+    this.lastState = undefined
+    this.lastSummaryChars = -1
+    this.segmentOffset = this.latest.segments.length
+    this.visibleStartedAt = this.latest.updatedAt
+    this.logger?.info(
+      'IM output summary unsilences turn %d of session %s after new input arrived (skipping %d prior segments)',
+      this.latest.turn, this.latest.session.sessionId, this.segmentOffset,
+    )
+    this.publish(this.latest)
+    return true
   }
 
   /**
@@ -426,35 +481,63 @@ class SummaryTurn implements ImTurnOutput {
   // ---------------------------------------------------------------------------------------------------------------
 
   /**
+   * The slice of `activity` visible to the chat: after a mid-turn unsilence, segments that preceded the new input
+   * stay hidden so silenced narration or tool calls do not leak into the new answer.
+   */
+  private visible(activity: ImActivity): ImActivity {
+    if (this.segmentOffset === 0) return activity
+    const startedAt = this.visibleStartedAt !== undefined && this.visibleStartedAt <= activity.updatedAt
+      ? this.visibleStartedAt
+      : activity.startedAt
+    return {
+      ...activity,
+      startedAt,
+      segments: activity.segments.slice(this.segmentOffset),
+    }
+  }
+
+  /**
    * The turn's message stream, opened on first use and kept for the rest of the turn.
    * @param activity - the turn as it stands when the stream opens: it resolves the rendering plan.
    * @returns the stream, or `undefined` when the platform refused to open one (fallback: one plain send).
    */
   private open(activity: ImActivity): Promise<MessageStream | undefined> {
-    this.ready ??= this.io.stream({
-      intervalMs: this.config.intervalMs,
-      ...this.resumeHandle === undefined ? {} : { resumeHandle: this.resumeHandle },
-      onOpen: (handle) => { this.handles?.save(activity.session.sessionId, this.io.chat, handle) },
-    }).then(
-      (stream) => {
-        this.plan = this.resolvePlan(activity, stream)
-        return stream
-      },
-      () => {
-        this.plan = this.resolvePlan(activity, undefined)
-        return undefined
-      },
-    )
+    if (this.ready === undefined) {
+      const epoch = this.epoch
+      const resumeHandle = epoch === 0 ? this.resumeHandle : undefined
+      this.ready = this.io.stream({
+        intervalMs: this.config.intervalMs,
+        ...resumeHandle === undefined ? {} : { resumeHandle },
+        onOpen: (handle) => {
+          if (this.epoch === epoch && !this.silent) {
+            this.handles?.save(activity.session.sessionId, this.io.chat, handle)
+          }
+        },
+      }).then(
+        (stream) => {
+          if (this.epoch === epoch && !this.closed && !this.silent) {
+            this.plan = this.resolvePlan(activity, stream, epoch)
+          }
+          return stream
+        },
+        () => {
+          if (this.epoch === epoch && !this.closed && !this.silent) {
+            this.plan = this.resolvePlan(activity, undefined, epoch)
+          }
+          return undefined
+        },
+      )
+    }
     return this.ready
   }
 
   /**
    * Whether the turn has reached the point where its message may appear: right away, or at its first tool call.
-   * @param activity - the turn as it stands now.
+   * @param activity - the visible slice of the turn as it stands now.
    * @returns whether the message may be published.
    */
   private showing(activity: ImActivity): boolean {
-    if (this.ready !== undefined || this.resumeHandle !== undefined) return true
+    if (this.ready !== undefined || (this.epoch === 0 && this.resumeHandle !== undefined)) return true
     if (this.config.firstOutput === 'immediate') return true
     // The silencing call itself is not the work the message is waiting for.
     return activity.segments.some(segment => segment.kind === 'tool' && segment.name !== NO_OUTPUT_TOOL)
@@ -464,9 +547,10 @@ class SummaryTurn implements ImTurnOutput {
    * The plan of this turn: what the stream's strategy allows, and the configured bounds.
    * @param activity - the turn, providing the session whose stop button a click routes back to.
    * @param stream - the opened stream, or `undefined` when the platform refused one.
+   * @param epoch - epoch that owns this stream, fencing callbacks after a mid-turn unsilence.
    * @returns the plan every render of this turn uses.
    */
-  private resolvePlan(activity: ImActivity, stream: MessageStream | undefined): SummaryPlan {
+  private resolvePlan(activity: ImActivity, stream: MessageStream | undefined, epoch: number): SummaryPlan {
     const plan: SummaryPlan = {
       editing: rewritesInPlace(stream?.strategy),
       showStop: this.config.showStop,
@@ -479,16 +563,16 @@ class SummaryTurn implements ImTurnOutput {
     // Cards need a message that can be rewritten: an appended or final-only stream could never show a card's change.
     if (this.cardService !== undefined && plan.editing) {
       const cards = this.cardService.turn(activity, this.io.chat)
-      cards.attach(() => { if (!this.closed) this.publish(this.latest) })
+      cards.attach(() => { if (!this.closed && !this.silent && this.epoch === epoch) this.publish(this.latest) })
       plan.cards = cards
     }
     this.logger?.info('IM output summary begins turn %d of %s in %s (editing=%s stop=%s progress=%s)',
       activity.turn, activity.session.sessionId, this.io.chat, plan.editing, plan.showStop,
       String(this.progress !== undefined))
     // Summaries need a rewritable message: an appended or final-only one could never replace an outdated summary.
-    if (!this.closed && this.progress !== undefined && plan.editing) {
+    if (!this.closed && !this.silent && this.epoch === epoch && this.progress !== undefined && plan.editing) {
       this.unwatch = this.progress.watch(activity.session.sessionId, activity.turn, (summary) => {
-        if (this.closed) return
+        if (this.closed || this.silent || this.epoch !== epoch) return
         this.summary = summary
         this.publish(this.latest)
       })
@@ -577,10 +661,13 @@ class SummaryTurn implements ImTurnOutput {
 
   /** Replace the streamed state with the running view of `activity` (never throws, never opens an empty message). */
   private publish(activity: ImActivity): void {
-    if (this.closed || this.silent || !this.showing(activity)) return
-    void this.open(activity).then((stream) => {
-      if (this.closed || this.silent) return
-      const content = this.running(activity)
+    if (this.closed || this.silent) return
+    const view = this.visible(activity)
+    if (!this.showing(view)) return
+    const epoch = this.epoch
+    void this.open(view).then((stream) => {
+      if (this.closed || this.silent || this.epoch !== epoch || this.plan === undefined) return
+      const content = this.running(view)
       if (content === undefined) return
       // A stream that stopped applying updates would otherwise freeze the card with no trace: report the state the
       // stream is in whenever it changes, and whenever a new summary goes out.
@@ -590,7 +677,7 @@ class SummaryTurn implements ImTurnOutput {
         this.lastState = state
         this.lastSummaryChars = summaryChars
         this.logger?.info('IM output summary of session %s publishes %d answer chars and %d summary chars (stream=%s)',
-          activity.session.sessionId, answerOf(activity).length, summaryChars, state)
+          view.session.sessionId, answerOf(view).length, summaryChars, state)
       }
       if (stream !== undefined) {
         this.published = true

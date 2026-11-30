@@ -710,3 +710,124 @@ test('abandon closes a lingering persisted card and clears the store', async () 
   assert.match(closedText, /多次重启中断/)
   assert.equal(stored.has(SESSION), false)
 })
+
+test('mid-turn unsilence restores output on first-tool turns while hiding prior silenced segments', async () => {
+  const { renderer, output, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' }, contribute: true })
+  const step1 = [text('第一段误静默文本'), tool(NO_OUTPUT_TOOL)]
+  output.update(activity(step1), 'tool')
+  assert.equal(await renderer.silence(SESSION), false)
+  await settled()
+  assert.equal(streams.length, 0)
+
+  // A new steered IM message arrives mid-turn and re-enables output for subsequent steps.
+  assert.equal(renderer.unsilence(SESSION), true)
+  await settled()
+  // Still first-tool: no tool called after unsilence yet, so no premature stream opens.
+  assert.equal(streams.length, 0)
+
+  const step2 = [...step1, runningTool('bash')]
+  output.update(activity(step2), 'tool')
+  await settled()
+  assert.equal(streams.length, 1)
+  assert.match(textOf(streams[0]!.updates.at(-1)), /bash/)
+
+  const done = [...step1, tool('bash'), text('第二段正式答复')]
+  await output.end(activity(done, 'done'))
+  assert.equal(sent.length, 1)
+  assert.match(textOf(sent[0]), /第二段正式答复/)
+  assert.doesNotMatch(textOf(sent[0]), /第一段误静默文本/)
+  assert.match(textOf(sent[0]), /1 次工具调用/)
+})
+
+test('mid-turn unsilence opens a fresh stream after an immediate card was recalled, and can be silenced again', async () => {
+  const { renderer, output, streams, sent } = turnHarness()
+  await settled()
+  assert.equal(streams.length, 1)
+  output.update(activity([text('旧草稿'), tool(NO_OUTPUT_TOOL)]), 'tool')
+  assert.equal(await renderer.silence(SESSION), true)
+  assert.deepEqual(streams[0]!.aborted, { recall: true, reason: 'no_output' })
+
+  assert.equal(renderer.unsilence(SESSION), true)
+  await settled()
+  assert.equal(streams.length, 2)
+  assert.equal(streams[0]!.closedWith, undefined)
+
+  await output.end(activity([text('旧草稿'), tool(NO_OUTPUT_TOOL), text('新回复')], 'done'))
+  assert.match(textOf(streams[1]!.closedWith), /新回复/)
+  assert.doesNotMatch(textOf(streams[1]!.closedWith), /旧草稿/)
+  assert.deepEqual(sent, [])
+
+  // Re-silencing after an unsilence suppresses the rest of the turn again.
+  const second = turnHarness({ config: { firstOutput: 'first-tool' } })
+  second.output.update(activity([tool(NO_OUTPUT_TOOL)]), 'tool')
+  assert.equal(await second.renderer.silence(SESSION), false)
+  assert.equal(second.renderer.unsilence(SESSION), true)
+  second.output.update(activity([tool(NO_OUTPUT_TOOL), tool(NO_OUTPUT_TOOL)]), 'tool')
+  assert.equal(await second.renderer.silence(SESSION), false)
+  await second.output.end(activity([tool(NO_OUTPUT_TOOL), tool(NO_OUTPUT_TOOL), text('再次静默')], 'done'))
+  assert.deepEqual(second.streams, [])
+  assert.deepEqual(second.sent, [])
+})
+
+test('applySummary unsilences on external user/message events only and no_output returns an explicit note', async () => {
+  const listeners = new Map<string, ((...args: any[]) => any)[]>()
+  const registeredTools = new Map<string, any>()
+  let registeredRenderer: any
+  const ctx: any = {
+    logger: { info() {}, warn() {}, error() {} },
+    get: () => undefined,
+    im: {
+      outputs: { register: (r: any) => { registeredRenderer = r; return () => {} } },
+      sessions: {
+        get: (id: string) => id === SESSION
+          ? { sessionId: SESSION, bindings: [{ chat: CHAT, writable: true }] }
+          : undefined,
+        stop: async () => {},
+      },
+    },
+    on: (name: string, fn: any) => {
+      listeners.set(name, [...listeners.get(name) ?? [], fn])
+      return () => {}
+    },
+    inject: (deps: string[], fn: (scoped: any) => void) => {
+      if (deps.includes('tools')) {
+        fn({
+          effect: (run: () => any) => { run(); return () => {} },
+          tools: { register: (def: any) => { registeredTools.set(def.name, def); return () => {} } },
+        })
+      }
+      return () => {}
+    },
+    effect: (fn: () => any) => { fn(); return () => {} },
+    waterfall: (_name: string, _msg: any, next: () => any) => next(),
+  }
+
+  applySummary(ctx, config({ firstOutput: 'first-tool' }))
+  const noOutputTool = registeredTools.get(NO_OUTPUT_TOOL)
+  assert.ok(noOutputTool)
+
+  const { io, sent } = sink()
+  const turn = registeredRenderer.begin(activity([]), io)
+  turn.update(activity([text('静默前'), tool(NO_OUTPUT_TOOL)]), 'tool')
+
+  const result = await noOutputTool.execute({}, { agent: { session: { id: SESSION } } })
+  assert.equal(result.status, 'silent')
+  assert.equal(result.withdrawn, false)
+  assert.match(String(result.note), /im_send/)
+
+  const emitSessionEvent = (sourceKind: string) => {
+    for (const fn of listeners.get('session/event') ?? []) {
+      fn({ id: SESSION }, { type: 'user/message', data: { role: 'user', content: [], source: { kind: sourceKind } } })
+    }
+  }
+
+  // Internal context reminder must NOT unsilence the turn.
+  emitSessionEvent('runtime-context')
+  // External IM steer DOES unsilence the turn.
+  emitSessionEvent('im')
+
+  await turn.end(activity([text('静默前'), tool(NO_OUTPUT_TOOL), text('外部消息回复')], 'done'))
+  assert.equal(sent.length, 1)
+  assert.match(textOf(sent[0]), /外部消息回复/)
+  assert.doesNotMatch(textOf(sent[0]), /静默前/)
+})
