@@ -40,7 +40,8 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
   }
   const sessions = new Map<string, ImSessionRecord>()
   const byKey = new Map<string, ImSessionRecord>()
-  const deliveries: Array<{ session: SessionId; mode: string; id: string }> = []
+  const deliveries: Array<{ session: SessionId; mode: string; id: string; content?: unknown; trigger?: unknown; header?: string }> = []
+  let failBatchCapacityOnce = false
   let seq = 1
   const emitted: Array<{ event: string; taskId: number }> = []
   const registeredTools = new Map<string, ToolEntry>()
@@ -80,8 +81,19 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
         byKey.set(created.key, created)
         return created
       },
-      deliver: async (id: SessionId, item: { id: string; mode: string }) => {
-        deliveries.push({ session: id, mode: item.mode, id: item.id })
+      deliver: async (id: SessionId, item: { id: string; mode: string; content?: unknown; trigger?: unknown; header?: string }) => {
+        if (failBatchCapacityOnce && Array.isArray(item.content) && item.content.length > 1) {
+          failBatchCapacityOnce = false
+          throw new ImError('capacity', 'IM delivery exceeds the configured byte limit.')
+        }
+        deliveries.push({
+          session: id,
+          mode: item.mode,
+          id: item.id,
+          ...item.content === undefined ? {} : { content: item.content },
+          ...item.trigger === undefined ? {} : { trigger: item.trigger },
+          ...item.header === undefined ? {} : { header: item.header },
+        })
         return { accepted: true }
       },
       bind: async (target: SessionId | string, bindings: ImBinding[]) => {
@@ -125,6 +137,7 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
     emitted,
     tables,
     registeredTools,
+    failNextBatchCapacity: () => { failBatchCapacityOnce = true },
     open: async () => {
       await host.open()
       applyTools(toolsCtx, im, host, config)
@@ -316,5 +329,58 @@ describe('ImTaskHost describe & shared router ownership', () => {
       () => env.host.relocate(task.session, []),
       (error: unknown) => error instanceof ImError && error.code === 'configuration',
     )
+  })
+
+  it('deliver() sends multi-message batches as one atomic steer and falls back per-message on capacity error', async () => {
+    const env = makeHarness()
+    await env.open()
+    const router = await env.im.sessions.ensure({
+      key: 'dispatch:chat:c1',
+      owner: 'dispatch',
+      composition: COMP,
+      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+    })
+    const task = await env.host.start({ owner: router.sessionId, title: 'Batch', brief: 'Start' })
+    const makeMsg = (key: string, seq: number, addressed: boolean) => ({
+      key,
+      seq,
+      chat: { key: 'c1' as ImChatKey, bot: 'b1', ref: { id: 'c1', type: 'group' }, source: 'test' },
+      sender: { id: `u-${seq}`, name: `User ${seq}`, self: false },
+      content: { type: 'message', attrs: {}, children: [] },
+      text: `msg-${seq}`,
+      mentions: { self: addressed, all: false, users: [] },
+      addressed,
+      time: seq * 1000,
+    }) as any
+
+    const m1 = makeMsg('b1|m1', 1, false)
+    const m2 = makeMsg('b1|m2', 2, true)
+    const m3 = makeMsg('b1|m3', 3, false)
+
+    // Single message keeps legacy `message:<key>` id.
+    const beforeSingle = env.deliveries.length
+    await env.host.deliver(task.id, [m1], { header: 'single-hdr' })
+    assert.equal(env.deliveries.length, beforeSingle + 1)
+    assert.equal(env.deliveries.at(-1)?.id, 'message:b1|m1')
+    assert.deepEqual(env.deliveries.at(-1)?.content, [m1])
+    assert.equal(env.deliveries.at(-1)?.trigger, m1)
+    assert.equal(env.deliveries.at(-1)?.header, 'single-hdr')
+
+    // Multi-message batch deduplicates keys, delivers once atomically, and triggers on the latest addressed message.
+    const beforeBatch = env.deliveries.length
+    await env.host.deliver(task.id, [m1, m2, m1, m3], { header: 'batch-hdr' })
+    assert.equal(env.deliveries.length, beforeBatch + 1)
+    assert.equal(env.deliveries.at(-1)?.id, 'messages:b1|m1,b1|m2,b1|m3')
+    assert.deepEqual(env.deliveries.at(-1)?.content, [m1, m2, m3])
+    assert.equal(env.deliveries.at(-1)?.trigger, m2)
+    assert.equal(env.deliveries.at(-1)?.header, 'batch-hdr')
+
+    // Oversized batch falling over maxInputBytes falls back to per-message delivery cleanly.
+    const beforeFallback = env.deliveries.length
+    env.failNextBatchCapacity()
+    await env.host.deliver(task.id, [m1, m2])
+    assert.equal(env.deliveries.length, beforeFallback + 2)
+    assert.equal(env.deliveries[beforeFallback]?.id, 'message:b1|m1')
+    assert.equal(env.deliveries[beforeFallback + 1]?.id, 'message:b1|m2')
   })
 })

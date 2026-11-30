@@ -307,15 +307,21 @@ export class FakeTasks implements ImTasksLike {
     const task = this.tasks.get(id)
     if (task === undefined) throw new ImError('access', `There is no task #${id}.`)
     if (messages.length === 0) throw new ImError('capacity', 'Deliver at least one message to a task.')
+    const unique: ImStoredMessage[] = []
+    const seen = new Set<string>()
     for (const message of messages) {
-      await this.im.sessions.deliver(task.session, {
-        id: message.key,
-        mode: 'steer',
-        content: [message],
-        trigger: message,
-        ...options?.header === undefined ? {} : { header: options.header },
-      })
+      if (seen.has(message.key)) continue
+      seen.add(message.key)
+      unique.push(message)
     }
+    const trigger = [...unique].reverse().find(message => message.addressed) ?? unique[unique.length - 1]!
+    await this.im.sessions.deliver(task.session, {
+      id: unique.length === 1 ? `message:${unique[0]!.key}` : `messages:${unique.map(m => m.key).join(',')}`,
+      mode: 'steer',
+      content: unique,
+      trigger,
+      ...options?.header === undefined ? {} : { header: options.header },
+    })
     return task
   }
 }

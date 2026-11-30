@@ -1776,23 +1776,48 @@ export class DispatchHost {
     if (reactions.length === 0 || messages.length === 0) {
       return await this.tasks.deliver(task.id, messages, header === undefined ? undefined : { header })
     }
-    const leading = messages.slice(0, -1)
-    if (leading.length > 0) {
-      await this.tasks.deliver(task.id, leading, header === undefined ? undefined : { header })
+    const unique: ImStoredMessage[] = []
+    const seen = new Set<string>()
+    for (const message of messages) {
+      if (seen.has(message.key)) continue
+      seen.add(message.key)
+      unique.push(message)
     }
-    const last = messages[messages.length - 1]!
-    const formatted = await this.im.format([last], {
+    const trigger = [...unique].reverse().find(message => message.addressed) ?? unique[unique.length - 1]!
+    const deliveryId = unique.length === 1
+      ? `message:${unique[0]!.key}`
+      : `messages:${unique.map(message => message.key).join(',')}`
+    const formatted = await this.im.format(unique, {
       style: 'xml',
       media: true,
       ...header === undefined ? {} : { header },
     })
     const content = this.appendReactionsToContent(formatted, reactions, WORKER_REACTION_NOTICE)
-    await this.im.sessions.deliver(task.session, {
-      id: `message:${last.key}`,
-      mode: 'steer',
-      content,
-      trigger: last,
-    })
+    try {
+      await this.im.sessions.deliver(task.session, {
+        id: deliveryId,
+        mode: 'steer',
+        content,
+        trigger,
+      })
+    } catch (error: unknown) {
+      if (unique.length === 1 || !(error instanceof ImError) || error.code !== 'capacity') throw error
+      const leading = unique.slice(0, -1)
+      await this.tasks.deliver(task.id, leading, header === undefined ? undefined : { header })
+      const last = unique[unique.length - 1]!
+      const tailFormatted = await this.im.format([last], {
+        style: 'xml',
+        media: true,
+        ...header === undefined ? {} : { header },
+      })
+      const tailContent = this.appendReactionsToContent(tailFormatted, reactions, WORKER_REACTION_NOTICE)
+      await this.im.sessions.deliver(task.session, {
+        id: `message:${last.key}`,
+        mode: 'steer',
+        content: tailContent,
+        trigger: last,
+      })
+    }
     return this.tasks.get(task.id) ?? task
   }
 

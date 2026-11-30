@@ -33,9 +33,43 @@ import {
 import { imTasksDomain, type ImTasksDomain } from './domain.ts'
 import { fill, stringsOf, type SessionTaskStrings } from './locale.ts'
 
-/** Delivery of one handed-over message: once per worker and message key. */
-function deliveryOf(message: ImMessage): ImDelivery {
-  return { id: `message:${message.key}`, mode: 'steer', content: [message], trigger: message, media: true }
+/** Deduplicate messages by key while preserving arrival order. */
+function dedupeMessages(messages: readonly ImMessage[]): ImMessage[] {
+  const unique: ImMessage[] = []
+  const seen = new Set<string>()
+  for (const message of messages) {
+    if (seen.has(message.key)) continue
+    seen.add(message.key)
+    unique.push(message)
+  }
+  return unique
+}
+
+/** Pick the reply trigger of a delivered batch: the latest addressed message, else the last message. */
+function triggerOf(messages: readonly ImMessage[]): ImMessage {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]!.addressed) return messages[i]!
+  }
+  return messages[messages.length - 1]!
+}
+
+/**
+ * Delivery of a handed-over batch as one atomic steer: a single message keeps its `message:<key>` id; a multi-message
+ * batch arrives together in one inbox entry so an idle worker sees the full routed context in step 1 instead of waking
+ * on the first message and receiving the rest as a mid-turn steer.
+ */
+function deliveryOf(messages: readonly ImMessage[], header?: string): ImDelivery {
+  const id = messages.length === 1
+    ? `message:${messages[0]!.key}`
+    : `messages:${messages.map(message => message.key).join(',')}`
+  return {
+    id,
+    mode: 'steer',
+    content: messages,
+    trigger: triggerOf(messages),
+    media: true,
+    ...header === undefined ? {} : { header },
+  }
 }
 
 /**
@@ -255,7 +289,8 @@ export class ImTaskHost implements ImTasks {
   }
 
   /**
-   * Hand messages over to a task's worker, once per message key.
+   * Hand a batch of messages over to a task's worker as one atomic steer (deduped by message key), falling back to
+   * per-message delivery only if the combined batch exceeds the host's single-delivery byte cap.
    * @param id - the task number.
    * @param messages - the messages to hand over.
    * @param options - presentation of the batch; its `header` precedes the formatted messages.
@@ -265,11 +300,14 @@ export class ImTaskHost implements ImTasks {
     const task = this.task(id)
     if (task === undefined) throw new ImError('access', `There is no task #${id}.`)
     if (messages.length === 0) throw new ImError('capacity', 'Deliver at least one message to a task.')
-    for (const message of messages) {
-      await this.im.sessions.deliver(task.session, {
-        ...deliveryOf(message),
-        ...options?.header === undefined ? {} : { header: options.header },
-      })
+    const batch = dedupeMessages(messages)
+    try {
+      await this.im.sessions.deliver(task.session, deliveryOf(batch, options?.header))
+    } catch (error: unknown) {
+      if (batch.length === 1 || !(error instanceof ImError) || error.code !== 'capacity') throw error
+      for (const message of batch) {
+        await this.im.sessions.deliver(task.session, deliveryOf([message], options?.header))
+      }
     }
     return await this.serial(async () => {
       const current = this.task(id) ?? task

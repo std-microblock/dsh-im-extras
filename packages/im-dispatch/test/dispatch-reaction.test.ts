@@ -250,6 +250,28 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
   assert.equal(base.im.logs.get(routerId)!.length, initialRouterCount + 1)
   assert.match(base.im.logs.get(routerId)!.at(-1)!.text, /emoji="QUESTION"/)
 
+  // Multi-message routeToTask with buffered reactions coalesces everything into ONE atomic worker delivery.
+  await base.tasks.describe(task.session, { followThread: true })
+  await host.onReaction(reactionEvent(workerMsg, 'EYES', {
+    id: 'ev-ok-4',
+    user: { id: 'u-owner' },
+    session: task.session,
+  }))
+  const batchA = base.im.store('前置上下文问题', quiet({ sender: { id: 'u-owner', name: 'Owner', self: false } }))
+  const batchB = base.im.store('@bot 顺便一起处理下', { sender: { id: 'u-owner', name: 'Owner', self: false } })
+  const countBeforeBatch = base.im.logs.get(task.session)!.length
+  await host.routeToTask(base.agent(routerId), task.id, [
+    { message: `#${batchA.seq}` },
+    { message: `#${batchB.seq}` },
+  ])
+  await wait(70)
+  assert.equal(base.im.logs.get(task.session)!.length, countBeforeBatch + 1)
+  const atomic = base.im.logs.get(task.session)!.at(-1)!
+  assert.match(atomic.text, /前置上下文问题/)
+  assert.match(atomic.text, /顺便一起处理下/)
+  assert.match(atomic.text, /emoji="EYES"/)
+  assert.equal(atomic.delivery.trigger, batchB)
+
   await host.dispose()
   await base.host.dispose()
 })
