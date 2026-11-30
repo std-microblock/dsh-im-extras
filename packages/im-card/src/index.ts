@@ -47,6 +47,7 @@ export { FULL_PLATFORM, platformNotes, probePlatform, type CardPlatform } from '
 export {
   CARD_BUTTON_PREFIX, CardService, reportNotes, requesterFrom, routedId, type RequesterSender, type CardActionContext,
   type CardActionHandler, type CardGuardContext, type CardGuardResult, type CardInteractionGuard,
+  type PublishedCard, type PublishRequest, type RehearseRequest,
 } from './service.ts'
 export { TurnCardSet, type TurnCards } from './turn.ts'
 
@@ -64,12 +65,14 @@ export class ImCardsService extends Service {
   static inject = ['im', 'storageDomain']
   static Config = Config
 
+  readonly config: CardsConfig
   readonly cards: CardService
   private readonly home: Context
   private readonly im: ImApi
 
-  constructor(ctx: Context, readonly config: CardsConfig) {
+  constructor(ctx: Context, config: CardsConfig) {
     super(ctx, 'imCards')
+    this.config = config
     this.home = ctx
     this.im = ctx.im
     this.cards = new CardService(ctx, this.im, config)

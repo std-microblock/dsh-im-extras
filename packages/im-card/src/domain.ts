@@ -26,6 +26,8 @@ export interface CardRecord {
   message?: string
   /** Bot id of that message. */
   bot?: string
+  /** Thread id the message carrying the card lives in, once known. */
+  thread?: string
   /**
    * Mode the message was published in and the kind of its part, as the publication's handle reported them: an edit
    * after a restart rebuilds the handle in them (Lark `card` / `card-inline`, QQ `markdown` / `message` …).
@@ -67,6 +69,8 @@ export interface HostRecord {
   chat: string
   bot: string
   message: string
+  /** Thread id the host message lives in, once known. */
+  thread?: string
   /** Mode and part kind of that message (see {@link CardRecord.mode}). */
   mode?: string
   partKind?: string
@@ -97,6 +101,7 @@ const cardSchema = z.looseObject({
   chat: z.string(),
   message: z.exactOptional(z.string()),
   bot: z.exactOptional(z.string()),
+  thread: z.exactOptional(z.string()),
   mode: z.exactOptional(z.string()),
   partKind: z.exactOptional(z.string()),
   sentAt: z.exactOptional(z.number()),
@@ -128,6 +133,7 @@ const hostSchema = z.looseObject({
   chat: z.string(),
   bot: z.string(),
   message: z.string(),
+  thread: z.exactOptional(z.string()),
   mode: z.exactOptional(z.string()),
   partKind: z.exactOptional(z.string()),
   sentAt: z.exactOptional(z.number()),

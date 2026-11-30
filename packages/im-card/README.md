@@ -34,7 +34,9 @@ element vocabulary; the IM adapter renders it (a Lark card, or QQ markdown with 
   due. `wakeOnTimer` turns the old behaviour back on (a due timer revives the card); it stays off unless a deployment
   really wants cards that hold a VM for their own timers.
 - **Talking to the agent.** `agent.send(text)` / `useCard().send(text)` delivers a `steer` message to the session
-  that published the card, prefixed with `<im-card id user user-id />`; rate-limited (`agentPerMinute`).
+  that published the card, carrying the card message as `trigger` (in its thread, or rooted at a top-level group card
+  on thread-capable platforms) and prefixed with `<im-card id chat message seq thread user user-id />`; rate-limited
+  (`agentPerMinute`).
 - **Files and network.** A card reaches the outside world through two host doors, both bounded. `fs` reads and writes
   files under one folder — `dataDir` relative to the publishing session's working directory — and refuses absolute
   paths, `..` and links that leave it (`src/data.ts`); `useStoredState(path, initial)` keeps one JSON value there, so

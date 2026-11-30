@@ -26,6 +26,8 @@ const output = {
         description: 'test: published into the test chat; checked: test without a test chat, nothing was sent.',
       },
       message: { type: 'string', description: 'Key of the published message.' },
+      seq: { type: 'integer', description: 'Per-chat seq of the published message.' },
+      thread: { type: 'string', description: 'Thread id the card was published into, when inside a thread.' },
       error: { type: 'string' },
       notes: {
         type: 'array', items: { type: 'string' },
@@ -110,6 +112,11 @@ export function applyCardTool(ctx: Context, im: ImApi, cards: CardService): void
       props: { type: 'json', description: 'JSON props passed to the default-exported component.' },
       chat: { type: 'string', description: 'Chat key or id; defaults to your home chat.' },
       quote: { type: 'string', description: 'Message key (bot|id) or seq (#12) to reply to.' },
+      thread: {
+        oneOf: [{ type: 'string' }, { type: 'boolean' }],
+        description: 'Thread id (or root message id) to publish into, or true to reply inside quote\'s thread; '
+          + 'omit to stay in the thread this session answered last, or the chat itself when none.',
+      },
       test: {
         type: 'boolean',
         description: 'Try the card first: publish it into the test chat (not the conversation), or only check it when '
@@ -139,14 +146,22 @@ export function applyCardTool(ctx: Context, im: ImApi, cards: CardService): void
         const chat = chatOf(im, session, args.chat)
         const { notes } = await cards.rehearse({ bundle, props, chat, cwd })
         const quote = args.quote === undefined ? undefined : quoteOf(im, chat, args.quote)
+        const thread: string | true | undefined = args.thread === true
+          ? true
+          : typeof args.thread === 'string'
+            ? args.thread
+            : undefined
         const published = await cards.publish({
           bundle, props, session, chat, cwd,
           ...quote === undefined ? {} : { quote },
+          ...thread === undefined ? {} : { thread },
           operationId: operationId(session, exec.callId),
         })
         return {
           card: published.id, status: published.status,
           ...published.message === undefined ? {} : { message: published.message },
+          ...published.seq === undefined ? {} : { seq: published.seq },
+          ...published.thread === undefined ? {} : { thread: published.thread },
           ...published.error === undefined ? {} : { error: published.error },
           ...notes.length === 0 ? {} : { notes },
         }
@@ -188,7 +203,7 @@ export function applyCardTool(ctx: Context, im: ImApi, cards: CardService): void
 
   ctx.tools.register(defineTool({
     name: 'im_list_cards',
-    description: 'List the cards you published, newest first: id, entry file, message key, and whether closed.',
+    description: 'List the cards you published, newest first: id, entry file, chat, message key, thread, and whether closed.',
     parameters: {} satisfies ParameterSchemaSpec,
     output: { schema: listOutput, render },
     isConcurrencySafe: () => true,
@@ -257,7 +272,9 @@ const listOutput = {
           properties: {
             id: { type: 'string', required: true },
             entry: { type: 'string', required: true },
+            chat: { type: 'string' },
             message: { type: 'string' },
+            thread: { type: 'string' },
             closed: { type: 'boolean', required: true },
           },
         },
