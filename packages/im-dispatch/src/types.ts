@@ -292,6 +292,8 @@ export interface ElementLike {
 
 /** One stored message (`ImMessage`) with everything the dispatch strategy reads. */
 export interface ImStoredMessage extends ImMessageLike {
+  /** Alternate platform ids under which this message may be referenced (e.g. QQ `REFIDX_` `msg_idx`). */
+  aliases?: readonly string[]
   sender: { id: string; name?: string; isBot?: boolean; self: boolean }
   /** Normalized content, `<message>` root. */
   content: ElementLike
@@ -408,6 +410,7 @@ export interface DispatchIm {
     trigger?(sessionId: string): ImStoredMessage | undefined
   }
   readonly history: ImHistoryLike
+  chat?(chat: string): ImChatLike | undefined
   bot?(chat: string): {
     selfId?: string
     getMessage?(chat: ChatRefLike, id: string): Promise<{ sender: { id: string; name?: string; isBot?: boolean } }>

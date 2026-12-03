@@ -169,8 +169,13 @@ export interface DispatchConfig {
   chatNames: Record<string, string>
   /** Debounce window (ms) before ambient unaddressed chatter/alerts wake a `watch`/`auto` chat router. */
   ambientDebounceMs: number
-  /** Maximum proactive `router_reply` sends allowed per hour on `ambient` wakes when `replyMode === 'proactive'`. */
+  /** Maximum proactive `router_reply` sends allowed per hour on `ambient` wakes when `replyMode === 'proactive'` (`0` = unlimited). */
   maxAutoRepliesPerHour: number
+  /**
+   * Strictly isolate every chat from every other chat: each router only sees and acts on tasks, route rules, and
+   * history belonging to its own bound chat(s). Direct/private chats are always isolated regardless of this flag.
+   */
+  isolateChats: boolean
   /** Prefix-cached cross-chat Chronicle configuration. */
   chronicle: ChronicleConfig
 }
@@ -271,6 +276,46 @@ export interface TaskRequest {
   /** A contiguous run of that chat, both ends included, instead of listing many references. */
   range?: { from: string; to: string }
   signal?: AbortSignal
+}
+
+/** Effective prompt settings and sources reported by `imDispatch.promptConfig()`. */
+export interface DispatchPromptsView {
+  effective: {
+    main: string
+    worker: string
+    chronicleCompact: string
+    chronicleQuery: string
+  }
+  seed: {
+    main?: string
+    worker?: string
+  }
+  saved: {
+    main?: string
+    worker?: string
+    chronicleCompact?: string
+    chronicleQuery?: string
+    updatedAt: number
+  } | null
+  builtin: {
+    main: string
+    worker: string
+    chronicleCompact: string
+    chronicleQuery: string
+  }
+  extensions: {
+    router: string[]
+    worker: string[]
+  }
+}
+
+/** Patch accepted by `imDispatch.setPrompts()`; `null` or `''` clears a field back to the deployment seed/built-in. */
+export interface DispatchPromptsPatch {
+  main?: string | null
+  worker?: string | null
+  chronicleCompact?: string | null
+  chronicleQuery?: string | null
+  reset?: boolean
 }
 
 /** One message reference of `route_messages_to_task`. */

@@ -228,3 +228,40 @@ test('a cut thread rule intercepts reply-to-bot without duplicating to dispatche
 
   await host.dispose()
 })
+
+test('replying to a QQ bot message whose REFIDX_ message block drifted resolves via stored own-message sender block', async () => {
+  const harness = boot({ autoThread: false })
+  const makeRefIdx = (msgByte: number, senderByte: number, groupByte: number) => {
+    const buf = Buffer.alloc(96)
+    buf.fill(msgByte, 0, 16)
+    buf.fill(senderByte, 16, 48)
+    buf.fill(groupByte, 48, 96)
+    return `REFIDX_${buf.toString('base64')}`
+  }
+
+  const outboundRef = makeRefIdx(0x11, 0xaa, 0x55)
+  const driftedRef = makeRefIdx(0x22, 0xaa, 0x55)
+  const otherRef = makeRefIdx(0x33, 0xbb, 0x55)
+
+  // Stored outbound bot message from before a cold restart carries the original ext_info.ref_idx alias.
+  harness.im.store('bot old reply', quiet({
+    aliases: [outboundRef],
+    sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
+  }))
+
+  // Inbound reply quotes the drifted REFIDX_ (not in history.get) and omits quote.sender (QQ contract).
+  const replyToBot = await harness.receive('追问一下', quiet({
+    quote: { key: `${BOT}|${driftedRef}` },
+    sender: { id: 'user-2', name: 'Bob', self: false },
+  }))
+  assert.equal(harness.outcomes.get(replyToBot.key)?.kind, 'handled')
+
+  // Replying to a human's REFIDX_ (different 32-byte sender block) stays ignored.
+  const replyToHuman = await harness.receive('回群友', quiet({
+    quote: { key: `${BOT}|${otherRef}` },
+    sender: { id: 'user-2', name: 'Bob', self: false },
+  }))
+  assert.deepEqual(harness.outcomes.get(replyToHuman.key), { kind: 'ignored' })
+
+  await harness.host.dispose()
+})

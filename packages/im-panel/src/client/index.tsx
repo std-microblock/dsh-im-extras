@@ -24,7 +24,11 @@ const PANEL_ID = 'im-panel'
 const STYLE_ID = 'dsh-im-panel/page.css'
 
 function ensureSheet(): void {
-  if (document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`) !== null) return
+  const existing = document.querySelector<HTMLStyleElement>(`style[data-plugin-css="${STYLE_ID}"]`)
+  if (existing !== null) {
+    existing.textContent = sheet
+    return
+  }
   const tag = document.createElement('style')
   tag.dataset.plugin = 'dsh-im-panel'
   tag.dataset.pluginCss = STYLE_ID

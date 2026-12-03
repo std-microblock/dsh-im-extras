@@ -203,9 +203,11 @@ export function applyPrompt(ctx: Context, im: ImApi, library: StickerLibrary, en
     order: PROMPT_ORDER,
     interpolate: false,
     text: (context) => {
+      const cfg = library.effectiveConfig()
+      if (!cfg.prompt) return ''
       const agent = (context as { agent?: { session: { id: string } } }).agent
       const record = agent === undefined ? undefined : im.sessions.of(agent.session.id as never)
-      return record === undefined ? '' : stickerPrompt(library.types(), library.enabledCount(), enabled)
+      return record === undefined ? '' : stickerPrompt(cfg.types, library.enabledCount(), enabled, cfg.stickerPrompt)
     },
   })
 }

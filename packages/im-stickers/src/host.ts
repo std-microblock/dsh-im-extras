@@ -186,7 +186,7 @@ export class StickerHost {
   autoOf(chat: string): AutoConfig {
     const info = this.deps.im.chat(chat as ImChatKey)
     const override = this.deps.library.override(chat)
-    return autoFor(this.config, {
+    return autoFor(this.deps.library.effectiveConfig(), {
       chat,
       source: info?.source,
       bot: info?.bot ?? (chat.includes('|') ? chat.slice(0, chat.indexOf('|')) : undefined),

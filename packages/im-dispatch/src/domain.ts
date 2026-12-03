@@ -89,6 +89,23 @@ const ruleSchema = z.object({
   updatedAt: z.number(),
 })
 
+/** Durable prompt overrides saved from the operator panel (`im_rules.settings['prompts']`). */
+export interface PromptOverrides {
+  main?: string
+  worker?: string
+  chronicleCompact?: string
+  chronicleQuery?: string
+  updatedAt: number
+}
+
+const settingsSchema = z.looseObject({
+  main: z.exactOptional(z.string()),
+  worker: z.exactOptional(z.string()),
+  chronicleCompact: z.exactOptional(z.string()),
+  chronicleQuery: z.exactOptional(z.string()),
+  updatedAt: z.number(),
+})
+
 const globalSchema = z.object({ nextRule: z.number().int().positive() })
 
 /** Dispatch storage: chats never expire and rules last until they are removed. */
@@ -99,6 +116,7 @@ export const dispatchDomain = {
   tables: {
     chats: { valueSchema: chatSchema },
     rules: { valueSchema: ruleSchema },
+    settings: { valueSchema: settingsSchema },
   },
 } as const
 
@@ -107,6 +125,7 @@ export interface DispatchStore {
   global: { get(): { nextRule: number }; set(value: { nextRule: number }): Promise<void> }
   chats: KvTableLike<DispatchChat>
   rules: KvTableLike<RouteRule>
+  settings: KvTableLike<PromptOverrides>
   close(): Promise<void>
 }
 
@@ -121,6 +140,7 @@ export function dispatchStore(domain: DomainLike): DispatchStore {
     global: domain.global as DispatchStore['global'],
     chats: domain.table('chats') as KvTableLike<DispatchChat>,
     rules: domain.table('rules') as KvTableLike<RouteRule>,
+    settings: domain.table('settings') as KvTableLike<PromptOverrides>,
     close: () => domain.close(),
   }
 }

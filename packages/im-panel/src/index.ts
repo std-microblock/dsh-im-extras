@@ -16,13 +16,21 @@ import {
   type PanelTasks,
 } from './core.ts'
 import {
-  BUILTIN_TABS, CHRONICLE_PATH, PANEL_PATH, TAB_ID, TAB_PATH, type ImPanelResult, type ImPanelState,
+  BUILTIN_TABS, CHRONICLE_PATH, PANEL_PATH, PROMPTS_PATH, TAB_ID, TAB_PATH, type ImPanelResult, type ImPanelState,
   type ImPanelTabDefinition, type ImPanelTabInfo,
 } from './protocol.ts'
+import {
+  CUSTOM_PROMPT_SECTION, imPanelDomain, PanelPrompts, PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION,
+  type PanelDispatchPrompts, type SystemPromptOverrides,
+} from './prompts.ts'
 
 export * from './protocol.ts'
 export { chroniclePage, commandOf, run, snapshot } from './core.ts'
 export type { PanelAuth, PanelDispatch, PanelIm, PanelServices, PanelTaskLike, PanelTasks } from './core.ts'
+export {
+  CUSTOM_PROMPT_SECTION, imPanelDomain, PanelPrompts, PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION,
+  type PanelDispatchPrompts, type SystemPromptOverrides,
+} from './prompts.ts'
 
 /** Plugin identity. */
 export const name = 'im-panel'
@@ -75,10 +83,12 @@ function reason(error: unknown): string {
 export class ImPanelService extends Service {
   private readonly home: Context
   private readonly registry = new Map<string, ImPanelTabDefinition>()
+  private readonly prompts: PanelPrompts
 
   constructor(ctx: Context) {
     super(ctx, 'imPanel')
     this.home = ctx
+    this.prompts = new PanelPrompts(ctx)
     ctx.inject(['connection'], (scoped) => { this.mount(scoped) })
   }
 
@@ -137,6 +147,7 @@ export class ImPanelService extends Service {
     const logger = this.home.logger('im-panel')
     try {
       if (url.pathname === TAB_PATH) return await this.handleTab(request, url)
+      if (url.pathname === PROMPTS_PATH) return await this.handlePrompts(request)
       if (url.pathname === CHRONICLE_PATH) {
         return request.method === 'GET'
           ? answer(200, await chroniclePage(this.services(), url.searchParams))
@@ -155,6 +166,23 @@ export class ImPanelService extends Service {
     } catch (error: unknown) {
       logger.warn('im-panel: a request failed: %s', reason(error))
       return answer(400, { ok: false, text: reason(error) })
+    }
+  }
+
+  private async handlePrompts(request: Request): Promise<Response> {
+    const dispatch = this.home.get('imDispatch') as PanelDispatchPrompts | undefined
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      return answer(200, await this.prompts.read(dispatch))
+    }
+    if (request.method !== 'POST') return answer(405, { ok: false, text: '不支持的请求方法' })
+    const body: unknown = await request.json().catch(() => { throw new Error('请求体不是 JSON') })
+    try {
+      const result = await this.prompts.run(body, dispatch)
+      this.home.emit('im-panel/command', 'prompts', '', body)
+      return answer(200, result)
+    } catch (error: unknown) {
+      this.home.logger('im-panel').warn('im-panel: prompts command failed: %s', reason(error))
+      return answer(200, { ok: false, text: reason(error) } satisfies ImPanelResult)
     }
   }
 
@@ -215,7 +243,9 @@ export class ImPanelService extends Service {
       'im-panel: snapshot and commands')
     scoped.effect(() => registry.register({ path: CHRONICLE_PATH, methods: ['GET'], requestBody: 'buffered', fetch }),
       'im-panel: chronicle')
-    scoped.effect(() => registry.register({ path: TAB_PATH, methods: ['GET', 'HEAD', 'POST'], requestBody: 'streaming', fetch }),
+    scoped.effect(() => registry.register({ path: PROMPTS_PATH, methods: ['GET', 'HEAD', 'POST'], requestBody: 'buffered', fetch }),
+      'im-panel: prompts')
+    scoped.effect(() => registry.register({ path: TAB_PATH, methods: ['GET', 'HEAD', 'POST'], requestBody: 'buffered', fetch }),
       'im-panel: extension tabs')
     logger.info('im-panel: the panel answers on %s of the GUI', PANEL_PATH)
   }

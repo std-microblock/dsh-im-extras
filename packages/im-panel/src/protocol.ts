@@ -18,10 +18,12 @@
 export const PANEL_PATH = '/api/im-panel'
 /** The chronicle browser. */
 export const CHRONICLE_PATH = `${PANEL_PATH}/chronicle`
+/** System & dispatch prompt configuration. */
+export const PROMPTS_PATH = `${PANEL_PATH}/prompts`
 /** The route every extension tab is answered on. */
 export const TAB_PATH = `${PANEL_PATH}/tab`
 /** Tab ids the panel itself uses. */
-export const BUILTIN_TABS = ['overview', 'sessions', 'tasks', 'rules', 'chats', 'chronicle'] as const
+export const BUILTIN_TABS = ['overview', 'sessions', 'tasks', 'rules', 'chats', 'prompts', 'chronicle'] as const
 /** What an extension tab id must look like. */
 export const TAB_ID = /^[a-z][a-z0-9-]{0,31}$/
 
@@ -220,6 +222,87 @@ export interface ImPanelResult {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Prompts tab API (`/api/im-panel/prompts`)
+
+/** One registered system-prompt section observed by the panel. */
+export interface ImPanelSystemSection {
+  readonly name: string
+  readonly order: number
+  readonly seedText: string
+  readonly effectiveText: string
+  readonly overridden: boolean
+  readonly interpolate: boolean
+}
+
+/** Global system-prompt view (`@deepseek-ai/dsh-system-prompt`). */
+export interface ImPanelSystemPrompts {
+  readonly available: boolean
+  readonly persistent: boolean
+  readonly personaPrefix: { readonly effective: string; readonly seed: string; readonly saved: string | null }
+  readonly personaSuffix: { readonly effective: string; readonly seed: string; readonly saved: string | null }
+  readonly extraPrompt: string
+  readonly sectionOverrides: Readonly<Record<string, string>>
+  readonly sections: readonly ImPanelSystemSection[]
+  readonly variables: readonly string[]
+}
+
+/** Dispatch & Chronicle prompt view (`dsh-im-dispatch`). */
+export interface ImPanelDispatchPrompts {
+  readonly effective: {
+    readonly main: string
+    readonly worker: string
+    readonly chronicleCompact: string
+    readonly chronicleQuery: string
+  }
+  readonly seed: {
+    readonly main?: string
+    readonly worker?: string
+  }
+  readonly saved: {
+    readonly main?: string
+    readonly worker?: string
+    readonly chronicleCompact?: string
+    readonly chronicleQuery?: string
+    readonly updatedAt: number
+  } | null
+  readonly builtin: {
+    readonly main: string
+    readonly worker: string
+    readonly chronicleCompact: string
+    readonly chronicleQuery: string
+  }
+  readonly extensions: {
+    readonly router: readonly string[]
+    readonly worker: readonly string[]
+  }
+}
+
+/** Complete payload of `GET /api/im-panel/prompts`. */
+export interface ImPanelPromptsState {
+  readonly system: ImPanelSystemPrompts
+  readonly dispatch?: ImPanelDispatchPrompts
+}
+
+/** Commands accepted by `POST /api/im-panel/prompts`. */
+export type ImPanelPromptsCommand =
+  | {
+      readonly action: 'save-system'
+      readonly personaPrefix?: string | null
+      readonly personaSuffix?: string | null
+      readonly extraPrompt?: string | null
+      readonly sectionOverrides?: Readonly<Record<string, string | null>>
+    }
+  | { readonly action: 'reset-system' }
+  | {
+      readonly action: 'save-dispatch'
+      readonly main?: string | null
+      readonly worker?: string | null
+      readonly chronicleCompact?: string | null
+      readonly chronicleQuery?: string | null
+    }
+  | { readonly action: 'reset-dispatch' }
+
+// ---------------------------------------------------------------------------------------------------------------
 // Tab extension API — host half
 
 /** What a tab's JSON handlers receive. */
@@ -282,6 +365,7 @@ export interface ImPanelTabProps {
 export interface ImPanelClientTab {
   id: string
   title: string
+  description?: string
   order?: number
   icon?: (props: { size?: number; className?: string }) => unknown
   component: (props: ImPanelTabProps) => unknown

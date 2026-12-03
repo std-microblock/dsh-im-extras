@@ -6,6 +6,7 @@
  */
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { ContextConfig, LimitsConfig, ModelConfig, RepeatConfig, StyleConfig } from './config.ts'
 
 /** One polished send as the panel shows it. */
 export interface PolishRecord {
@@ -43,11 +44,30 @@ export interface PolishRecord {
   durationMs: number
 }
 
-/** The panel's switch for one chat. */
+/** The panel's override for one chat. */
 export interface ChatOverride {
   chat: string
   /** Polish on or off for this chat, overriding the configuration. */
   enabled?: boolean
+  /** Optional style overrides for this chat. */
+  style?: Partial<StyleConfig>
+  /** Optional extra polish instructions for this chat. */
+  note?: string
+  updatedAt: number
+}
+
+/** Global polish settings saved from the panel; present fields override the deployment config seed. */
+export interface PolishSettingsOverride {
+  enabled?: boolean
+  style?: Partial<StyleConfig>
+  note?: string
+  systemPrompt?: string
+  userPrompt?: string
+  model?: Partial<ModelConfig>
+  limits?: Partial<LimitsConfig>
+  repeat?: Partial<RepeatConfig>
+  context?: Partial<ContextConfig>
+  skipMarker?: string
   updatedAt: number
 }
 
@@ -73,6 +93,11 @@ const recordSchema = z.looseObject({
 const overrideSchema = z.looseObject({
   chat: z.string(),
   enabled: z.exactOptional(z.boolean()),
+  note: z.exactOptional(z.string()),
+  updatedAt: z.number(),
+})
+
+const settingsSchema = z.looseObject({
   updatedAt: z.number(),
 })
 
@@ -85,6 +110,7 @@ export const imPolishDomain = defineDomain({
   tables: {
     records: domainTable<string, PolishRecord>(recordSchema as unknown as z.ZodType<PolishRecord>),
     chats: domainTable<string, ChatOverride>(overrideSchema as unknown as z.ZodType<ChatOverride>),
+    settings: domainTable<string, PolishSettingsOverride>(settingsSchema as unknown as z.ZodType<PolishSettingsOverride>),
   },
 })
 

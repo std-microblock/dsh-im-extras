@@ -43,6 +43,7 @@ test('the config gets the shipped defaults and refuses an incomplete composition
     chatNames: {},
     ambientDebounceMs: 3000,
     maxAutoRepliesPerHour: 6,
+    isolateChats: false,
     chronicle: {
       enabled: true,
       reasoningEffort: 'off',
@@ -147,4 +148,15 @@ test('the strategy mounts once its services exist, and routes the im/message wat
   assert.equal(view.replyMode, 'proactive')
   assert.equal(seen.length, 1)
   assert.equal((await service.chats()).find(chat => chat.chat === CHAT_KEY)?.replyMode, 'proactive')
+
+  // Operator prompt overrides take effect immediately and reset cleanly.
+  const initialPrompts = await service.promptConfig()
+  assert.equal(initialPrompts.saved, null)
+  const updatedPrompts = await service.setPrompts({ main: '自定义路由提示词', chronicleCompact: '自定义压缩提示词' })
+  assert.equal(updatedPrompts.effective.main, '自定义路由提示词')
+  assert.equal(updatedPrompts.effective.chronicleCompact, '自定义压缩提示词')
+  assert.match(text({ agent: { session: { id: routerId } } }), /自定义路由提示词/)
+  const resetPrompts = await service.setPrompts({ reset: true })
+  assert.equal(resetPrompts.saved, null)
+  assert.match(text({ agent: { session: { id: routerId } } }), /前台 Router 会话/)
 })

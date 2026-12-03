@@ -22,6 +22,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImChatKey } from '@deepseek-ai/dsh-im'
 import type { ImStickersService } from './index.ts'
+import type { StickerSettingsPatch } from './library.ts'
 import type { StickerFilter } from './pick.ts'
 
 /** The id of the sticker tab. */
@@ -45,6 +46,7 @@ export interface PanelHost {
 export type StickerTabService = Pick<ImStickersService,
   'list' | 'stats' | 'types' | 'job' | 'file' | 'upload' | 'update' | 'updateMany' | 'remove' | 'classify' | 'cancelJob'
   | 'collect' | 'overrides' | 'setChat' | 'autoOf' | 'send'>
+  & Partial<Pick<ImStickersService, 'settingsView' | 'saveSettings'>>
 
 /**
  * Register the sticker tab once the panel is mounted.
@@ -103,6 +105,10 @@ async function read(service: StickerTabService, path: string, query: URLSearchPa
     const chat = query.get('chat')
     return Response.json({ overrides: service.overrides(), ...chat ? { auto: service.autoOf(chat) } : {} })
   }
+  if (path === 'settings') {
+    if (!service.settingsView) return Response.json({ ok: false, text: '当前版本不支持表情设置编辑' }, { status: 404 })
+    return Response.json(service.settingsView())
+  }
   if (path !== '' && path !== 'list') return Response.json({ ok: false, text: `unknown path ${path}` }, { status: 404 })
   const base = filterOf(query)
   const limit = Math.max(1, Math.min(Number(query.get('limit') ?? 60) || 60, 500))
@@ -148,6 +154,7 @@ interface Command {
   media?: string
   percent?: number
   clear?: boolean
+  patch?: StickerSettingsPatch
 }
 
 async function command(service: StickerTabService, body: unknown): Promise<unknown> {
@@ -200,6 +207,16 @@ async function command(service: StickerTabService, body: unknown): Promise<unkno
       if (!c.chat) throw new Error('chat is required')
       const result = await service.send(c.chat as ImChatKey, Number(c.id))
       return { ok: result.status === 'confirmed', text: result.status === 'confirmed' ? '已发送' : `${result.status} ${result.error ?? ''}` }
+    }
+    case 'save-settings': {
+      if (!service.saveSettings) throw new Error('当前版本不支持保存表情设置')
+      const settings = await service.saveSettings(c.patch ?? {})
+      return { ok: true, text: '已保存表情与提示词设置', settings }
+    }
+    case 'reset-settings': {
+      if (!service.saveSettings) throw new Error('当前版本不支持恢复表情设置')
+      const settings = await service.saveSettings({ reset: true })
+      return { ok: true, text: '已恢复为部署默认设置', settings }
     }
     default:
       throw new Error(`unknown action ${String(c.action)}`)

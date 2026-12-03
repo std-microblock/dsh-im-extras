@@ -16,6 +16,8 @@ describe('polish panel tab', () => {
         clear: async () => 3,
         preview: async (chat: string, text: string) => ({ action: 'kept', text, chat }),
         chatState: (chat: string) => ({ enabled: true, chat }),
+        settingsView: () => ({ effective: { enabled: true }, seed: { enabled: true }, saved: null, builtin: { main: '', subs: [], systemPrompt: '', userPrompt: '' } }),
+        saveSettings: async (patch: unknown) => { calls.push(['saveSettings', patch]); return { effective: { enabled: false }, seed: { enabled: true }, saved: patch, builtin: { main: '', subs: [], systemPrompt: '', userPrompt: '' } } },
       } as never,
     }
   }
@@ -41,6 +43,16 @@ describe('polish panel tab', () => {
     assert.deepEqual(calls.at(-1), ['setChat', 'c', undefined])
     assert.deepEqual(await tab.command!({ path: '', body: { action: 'clear' } }), { ok: true, text: '已删除 3 条记录' })
     assert.deepEqual(await tab.command!({ path: '', body: { action: 'preview', chat: 'c', text: 't' } }), { action: 'kept', text: 't', chat: 'c' })
+    assert.deepEqual(await tab.command!({ path: '', body: { action: 'preview', text: 't' } }), { action: 'kept', text: 't', chat: '' })
+    assert.equal((await tab.read!({ path: 'settings', query: new URLSearchParams() }) as { saved: unknown }).saved, null)
+    const savedRes = await tab.command!({ path: '', body: { action: 'save-settings', patch: { enabled: false } } }) as { ok: boolean }
+    assert.equal(savedRes.ok, true)
+    assert.deepEqual(calls.at(-1), ['saveSettings', { enabled: false }])
+    const resetRes = await tab.command!({ path: '', body: { action: 'reset-settings' } }) as { ok: boolean }
+    assert.equal(resetRes.ok, true)
+    assert.deepEqual(calls.at(-1), ['saveSettings', { reset: true }])
+    await tab.command!({ path: '', body: { action: 'set-chat', chat: 'c', enabled: true, note: 'hi' } })
+    assert.deepEqual(calls.at(-1), ['setChat', 'c', { enabled: true, note: 'hi' }])
     await assert.rejects(tab.command!({ path: '', body: { action: 'bogus' } }), /unknown action/)
   })
 })

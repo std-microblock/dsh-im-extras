@@ -22,7 +22,8 @@ import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {
-  ChatConfigView, ConfigureChatRequest, DispatchConfig, RouteRuleRequest, RouteRuleView,
+  ChatConfigView, ConfigureChatRequest, DispatchConfig, DispatchPromptsPatch, DispatchPromptsView,
+  RouteRuleRequest, RouteRuleView,
 } from './api.ts'
 import { isRouterKey } from './api.ts'
 import type {
@@ -158,6 +159,7 @@ export class ImDispatchService extends Service {
     const logger = ctx.logger('im-dispatch')
     const im = ctx.im as unknown as DispatchIm
     const storage = ctx.storageDomain as unknown as StorageDomainLike
+    let hostRef: DispatchHost | undefined
     this.chronicle = new ChronicleService({
       storage,
       llm: () => ctx.get('llm') as LlmServiceLike | undefined,
@@ -165,6 +167,8 @@ export class ImDispatchService extends Service {
       defaultModel: config.main.model,
       config: config.chronicle,
       logger,
+      isExcludedChat: chatKey => hostRef?.isDirectChat(chatKey) ?? false,
+      prompts: () => hostRef?.chroniclePrompts() ?? {},
     })
     let titles: SessionTitleSynchronizer | undefined
     this.host = new DispatchHost({
@@ -185,6 +189,7 @@ export class ImDispatchService extends Service {
         prompts: role => [...this.prompts[role]].map(text => text()),
       },
     })
+    hostRef = this.host
     titles = new SessionTitleSynchronizer({
       host: this.host,
       im,
@@ -386,6 +391,16 @@ export class ImDispatchService extends Service {
    */
   configureChat(chat: string, request: Omit<ConfigureChatRequest, 'chat'>): Promise<ChatConfigView> {
     return this.host.panelConfigureChat(chat, request)
+  }
+
+  /** Effective dispatch & Chronicle prompt settings, seeds, saved overrides, built-ins, and plugin extensions. */
+  promptConfig(): Promise<DispatchPromptsView> {
+    return this.host.panelPromptConfig()
+  }
+
+  /** Save or reset dispatch & Chronicle prompt overrides; takes effect on the next prompt assembly / Chronicle call. */
+  setPrompts(patch: DispatchPromptsPatch): Promise<DispatchPromptsView> {
+    return this.host.panelSetPrompts(patch)
   }
 
   // -------------------------------------------------------------------------------------------------------------

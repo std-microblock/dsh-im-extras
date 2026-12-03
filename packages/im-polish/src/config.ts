@@ -119,6 +119,12 @@ export interface PolishConfig {
   /** Global switch; rules and panel overrides refine it per chat. */
   enabled: boolean
   style: StyleConfig
+  /** Global extra instructions appended to the polish prompt for every chat. */
+  note?: string
+  /** Optional custom system prompt template (`{{main}}`, `{{subs}}`, `{{note}}`, `{{markdown}}`, `{{skip}}`, `{{marker}}`); empty = built-in. */
+  systemPrompt?: string
+  /** Optional custom user prompt template (`{{transcript}}`, `{{botRecent}}`, `{{draft}}`, `{{feedback}}`, `{{marker}}`); empty = built-in. */
+  userPrompt?: string
   rules: PolishRule[]
   model: ModelConfig
   context: ContextConfig
@@ -154,6 +160,9 @@ const styleFields = {
 export const Config: z<PolishConfig> = z.object({
   enabled: z.boolean().default(true),
   style: z.object(styleFields),
+  note: z.string().role('textarea').default(''),
+  systemPrompt: z.string().role('textarea').default(''),
+  userPrompt: z.string().role('textarea').default(''),
   rules: z.array(z.object({
     chats: z.array(z.string()),
     sources: z.array(z.string()),
@@ -233,17 +242,108 @@ export function ruleMatches(rule: PolishRule, subject: RuleSubject): boolean {
     && listed(rule.owners, subject.owner)
 }
 
+/** Panel-level global override shape merged over the deployment config seed. */
+export interface PolishConfigOverride {
+  enabled?: boolean
+  style?: Partial<StyleConfig>
+  note?: string
+  systemPrompt?: string
+  userPrompt?: string
+  model?: Partial<ModelConfig>
+  context?: Partial<ContextConfig>
+  repeat?: Partial<RepeatConfig>
+  limits?: Partial<LimitsConfig>
+  skipMarker?: string
+}
+
+function clampNumber(value: unknown, fallback: number, min: number, max?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const lo = Math.max(min, value)
+  return max === undefined ? lo : Math.min(max, lo)
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max?: number): number {
+  return Math.floor(clampNumber(value, fallback, min, max))
+}
+
+function optionalRouteString(saved: string | undefined, base: string | undefined): string | undefined {
+  if (saved === undefined) return base
+  const trimmed = saved.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
 /**
- * Fold the rules that match one send onto the global configuration, then the panel's per-chat switch.
+ * Merge durable panel overrides onto the deployment config seed.
+ * @param base - the deployment config from cordis.patch.yml.
+ * @param saved - panel overrides, if any.
+ * @returns the effective polish configuration.
+ */
+export function mergePolishConfig(base: PolishConfig, saved: PolishConfigOverride | undefined): PolishConfig {
+  if (saved === undefined) return base
+  const style: StyleConfig = {
+    main: typeof saved.style?.main === 'string' ? saved.style.main : base.style.main,
+    subs: Array.isArray(saved.style?.subs) ? saved.style.subs.map(s => String(s)) : [...base.style.subs],
+    pickMin: clampInt(saved.style?.pickMin, base.style.pickMin, 0),
+    pickMax: clampInt(saved.style?.pickMax, base.style.pickMax, 0),
+  }
+  const provider = optionalRouteString(saved.model?.provider, base.model.provider)
+  const model = optionalRouteString(saved.model?.model, base.model.model)
+  const reasoningEffort = optionalRouteString(saved.model?.reasoningEffort, base.model.reasoningEffort)
+  const modelConfig: ModelConfig = {
+    ...provider === undefined ? {} : { provider },
+    ...model === undefined ? {} : { model },
+    ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    temperature: clampNumber(saved.model?.temperature, base.model.temperature, 0, 2),
+    timeoutMs: clampInt(saved.model?.timeoutMs, base.model.timeoutMs, 1),
+  }
+  return {
+    ...base,
+    enabled: typeof saved.enabled === 'boolean' ? saved.enabled : base.enabled,
+    style,
+    note: typeof saved.note === 'string' ? saved.note : (base.note ?? ''),
+    systemPrompt: typeof saved.systemPrompt === 'string' ? saved.systemPrompt : (base.systemPrompt ?? ''),
+    userPrompt: typeof saved.userPrompt === 'string' ? saved.userPrompt : (base.userPrompt ?? ''),
+    model: modelConfig,
+    context: {
+      messages: clampInt(saved.context?.messages, base.context.messages, 0),
+      botMessages: clampInt(saved.context?.botMessages, base.context.botMessages, 0),
+      maxChars: clampInt(saved.context?.maxChars, base.context.maxChars, 1),
+    },
+    repeat: {
+      threshold: clampNumber(saved.repeat?.threshold, base.repeat.threshold, 0, 1),
+      minChars: clampInt(saved.repeat?.minChars, base.repeat.minChars, 0),
+      windowMs: clampInt(saved.repeat?.windowMs, base.repeat.windowMs, 0),
+      retry: typeof saved.repeat?.retry === 'boolean' ? saved.repeat.retry : base.repeat.retry,
+      drop: typeof saved.repeat?.drop === 'boolean' ? saved.repeat.drop : base.repeat.drop,
+      modelDrop: typeof saved.repeat?.modelDrop === 'boolean' ? saved.repeat.modelDrop : base.repeat.modelDrop,
+      modelDropMinSimilarity: clampNumber(saved.repeat?.modelDropMinSimilarity, base.repeat.modelDropMinSimilarity, 0, 1),
+    },
+    limits: {
+      maxInputChars: clampInt(saved.limits?.maxInputChars, base.limits.maxInputChars, 1),
+      maxLines: clampInt(saved.limits?.maxLines, base.limits.maxLines, 1),
+      minChars: clampInt(saved.limits?.minChars, base.limits.minChars, 0),
+      maxTextChars: clampInt(saved.limits?.maxTextChars, base.limits.maxTextChars, 1),
+    },
+    skipMarker: typeof saved.skipMarker === 'string' ? saved.skipMarker : base.skipMarker,
+  }
+}
+
+/**
+ * Fold the rules that match one send onto the global configuration, then the panel's per-chat override.
  * @param config - the operator configuration.
  * @param subject - the chat and the sending session.
- * @param override - the panel's switch for this chat, when one was set.
+ * @param override - the panel's override for this chat, when one was set.
  * @returns the effective switch, style and note.
  */
-export function resolveChat(config: PolishConfig, subject: RuleSubject, override?: { enabled?: boolean | undefined }): ResolvedChatConfig {
+export function resolveChat(
+  config: PolishConfig,
+  subject: RuleSubject,
+  override?: { enabled?: boolean | undefined; style?: Partial<StyleConfig> | undefined; note?: string | undefined },
+): ResolvedChatConfig {
   let enabled = config.enabled
   let style: StyleConfig = { ...config.style, subs: [...config.style.subs] }
   const notes: string[] = []
+  if (config.note !== undefined && config.note.trim() !== '') notes.push(config.note.trim())
   for (const rule of config.rules) {
     if (!ruleMatches(rule, subject)) continue
     if (rule.enabled !== undefined) enabled = rule.enabled
@@ -258,5 +358,14 @@ export function resolveChat(config: PolishConfig, subject: RuleSubject, override
     if (rule.note !== undefined && rule.note.trim() !== '') notes.push(rule.note.trim())
   }
   if (override?.enabled !== undefined) enabled = override.enabled
+  if (override?.style !== undefined) {
+    style = {
+      main: override.style.main !== undefined && override.style.main.trim() !== '' ? override.style.main : style.main,
+      subs: override.style.subs ?? style.subs,
+      pickMin: override.style.pickMin ?? style.pickMin,
+      pickMax: override.style.pickMax ?? style.pickMax,
+    }
+  }
+  if (override?.note !== undefined && override.note.trim() !== '') notes.push(override.note.trim())
   return { enabled, style, note: notes.join('\n') }
 }

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { ImageTools, StickerLibrary, stickersTab, type RunResult, type StickerTabService } from '../src/index.ts'
+import {
+  classifySystem, ImageTools, StickerLibrary, stickerPrompt, stickersTab,
+  type RunResult, type StickerTabService,
+} from '../src/index.ts'
 import { config, memoryStorage, PNG, png, quiet, tempDir } from './helpers.ts'
 
 const failing = async (): Promise<RunResult> => ({ code: -1, stdout: Buffer.alloc(0), stderr: '' })
@@ -34,6 +37,8 @@ async function setup() {
     setChat: (chat: string, value: never) => library.setChat(chat, value),
     autoOf: () => ({ enabled: true, percent: 8, gapMs: 7000, tag: 'general' }),
     send: async (chat: string, id: number) => { sent.push([chat, id]); return { status: 'confirmed' } },
+    settingsView: () => library.settingsView(),
+    saveSettings: (patch: never) => library.saveSettings(patch),
   } as unknown as StickerTabService
   const tab = stickersTab(service)
   const call = (method: string, path: string, query = '', body?: BodyInit, headers?: HeadersInit) => {
@@ -96,6 +101,54 @@ describe('sticker panel tab', () => {
       const overrides = await (await t.call('GET', 'chats', 'chat=lark:a|c')).json() as { overrides: unknown[]; auto: unknown }
       assert.equal(overrides.overrides.length, 1)
       assert.ok(overrides.auto)
+    } finally { await t.cleanup() }
+  })
+
+  it('reads, updates, and resets global sticker settings and prompt templates', async () => {
+    const t = await setup()
+    try {
+      const json = (body: unknown) => t.call('POST', '', '', JSON.stringify(body), { 'content-type': 'application/json' }).then(r => r.json())
+      const initial = await (await t.call('GET', 'settings')).json() as {
+        effective: { types: { id: string; name: string; desc: string }[]; auto: { percent: number; gapMs: number }; prompt: boolean; stickerPrompt: string }
+        saved: unknown
+        builtin: { stickerPrompt: string; classifyPrompt: string }
+      }
+      assert.equal(initial.saved, null)
+      assert.ok(initial.builtin.stickerPrompt.includes('{{types}}'))
+      assert.ok(initial.builtin.classifyPrompt.includes('{{types}}'))
+
+      const saved = await json({
+        action: 'save-settings',
+        patch: {
+          types: [{ id: 'cat', name: '猫猫', desc: '猫咪相关' }],
+          minWeight: 20,
+          auto: { percent: 15, gapMs: 5000, tag: 'cat' },
+          prompt: true,
+          stickerPrompt: '自定义({{count}}):\n{{types}}',
+          classifyPrompt: '分类({{types}})',
+        },
+      }) as { ok: boolean; settings: { effective: { types: { id: string }[]; minWeight: number; auto: { percent: number; gapMs: number; tag: string }; stickerPrompt: string; classifyPrompt: string }; saved: unknown } }
+      assert.equal(saved.ok, true)
+      assert.ok(saved.settings.saved)
+      assert.deepEqual(saved.settings.effective.types.map(x => x.id), ['cat'])
+      assert.equal(saved.settings.effective.minWeight, 20)
+      assert.equal(saved.settings.effective.auto.percent, 15)
+      assert.equal(saved.settings.effective.auto.gapMs, 5000)
+      assert.equal(saved.settings.effective.auto.tag, 'cat')
+
+      assert.equal(
+        stickerPrompt(t.library.types(), 3, ['send_sticker'], saved.settings.effective.stickerPrompt),
+        '自定义(3):\n- 猫猫（cat）：猫咪相关',
+      )
+      assert.equal(
+        classifySystem(t.library.types(), saved.settings.effective.classifyPrompt),
+        '分类(- cat 猫猫：猫咪相关)',
+      )
+
+      const reset = await json({ action: 'reset-settings' }) as { ok: boolean; settings: { saved: unknown; effective: { minWeight: number } } }
+      assert.equal(reset.ok, true)
+      assert.equal(reset.settings.saved, null)
+      assert.equal(reset.settings.effective.minWeight, 0)
     } finally { await t.cleanup() }
   })
 })

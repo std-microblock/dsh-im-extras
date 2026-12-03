@@ -140,6 +140,38 @@ describe('PolishHost', () => {
     assert.deepEqual(host.records().map(r => r.original), ['第三句话', '第二句话'])
     assert.equal(await host.clear(), 2)
   })
+
+  it('persists global style & prompt overrides, per-chat note/style overrides, and resets to seed', async () => {
+    const { host, requests } = harness(baseConfig(), ['改写A', '改写B', '改写C'])
+    await host.open()
+    await host.saveSettings({
+      style: { main: '超萌猫娘风格', subs: ['如有需要，句尾加喵'], pickMin: 1, pickMax: 1 },
+      note: '全局附加说明',
+      systemPrompt: 'CUSTOM-SYS {{main}} | {{subs}} | {{note}}',
+      userPrompt: 'CUSTOM-USER {{draft}}',
+    })
+    assert.equal(host.settingsView().effective.style.main, '超萌猫娘风格')
+    assert.ok(host.settingsView().saved !== null)
+
+    // Global preview without chat key uses saved style & templates
+    const prev = await host.preview('', '今天下雨了', 's1')
+    assert.equal(prev.action, 'rewritten')
+    assert.equal(requests[0]?.system, 'CUSTOM-SYS 超萌猫娘风格 | - 如有需要，句尾加喵 | \n这个会话的额外要求：\n全局附加说明\n')
+    assert.equal(requests[0]?.user, 'CUSTOM-USER 今天下雨了')
+
+    // Per-chat style & note override
+    await host.setChat(CHAT, { enabled: true, note: '本群偏正式', style: { main: '正式公告风' } })
+    await host.preview(CHAT, '发布更新', 's1')
+    assert.match(String(requests[1]?.system), /正式公告风/)
+    assert.match(String(requests[1]?.system), /本群偏正式/)
+
+    // Reset global settings back to deployment seed
+    await host.saveSettings({ reset: true })
+    assert.equal(host.settingsView().saved, null)
+    assert.equal(host.settingsView().effective.style.main, 'short')
+    await host.setChat(CHAT, { clear: true })
+    assert.equal(host.overrides().length, 0)
+  })
 })
 
 describe('the text bubble ceiling', () => {

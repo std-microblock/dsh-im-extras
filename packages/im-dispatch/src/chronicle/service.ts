@@ -27,7 +27,22 @@ export interface ChronicleServiceOptions {
   config: ChronicleConfig
   logger: Logger
   ephemeral?: EphemeralTracker
+  /** Return `true` for chats (e.g. direct/private chats) that must never enter or be queried from Chronicle. */
+  isExcludedChat?: (chatKey: string) => boolean
+  /** Optional runtime prompt overrides (empty/omitted falls back to built-in constants). */
+  prompts?: () => { compact?: string | undefined; query?: string | undefined }
   now?: () => number
+}
+
+/** Heuristic fallback identifying direct/private chat keys (`bot|user:...`, `bot|dm:...`, `bot|p2p:...`). */
+function isDirectChatKey(chatKey: string): boolean {
+  const sep = chatKey.indexOf('|')
+  const id = sep < 0 ? chatKey : chatKey.slice(sep + 1)
+  return id.startsWith('user:') || id.startsWith('dm:') || id.startsWith('p2p:')
+}
+
+function isDirectType(type: string | undefined): boolean {
+  return type === 'direct' || type === 'private'
 }
 
 interface PendingRecord {
@@ -77,6 +92,8 @@ export class ChronicleService {
   private readonly defaultModel: string
   private readonly llm: () => LlmServiceLike | undefined
   private readonly logger: Logger
+  private readonly isExcludedChat: ((chatKey: string) => boolean) | undefined
+  private readonly prompts: (() => { compact?: string | undefined; query?: string | undefined }) | undefined
   private readonly now: () => number
   private readonly opened: Promise<ChronicleStore>
   private readonly seenKeys = new Set<string>()
@@ -90,9 +107,16 @@ export class ChronicleService {
     this.llm = options.llm
     this.logger = options.logger
     this.ephemeral = options.ephemeral ?? new EphemeralTracker()
+    this.isExcludedChat = options.isExcludedChat
+    this.prompts = options.prompts
     this.now = options.now ?? (() => Date.now())
     this.opened = options.storage.open(chronicleDomain).then(chronicleStore)
     this.opened.catch(() => {})
+  }
+
+  /** Whether a chat is excluded from the cross-chat Chronicle (all direct/private chats). */
+  private isExcluded(chatKey: string): boolean {
+    return isDirectChatKey(chatKey) || (this.isExcludedChat?.(chatKey) ?? false)
   }
 
   /** Wait for pending compactions and close the storage domain. */
@@ -110,7 +134,7 @@ export class ChronicleService {
 
   /** Record a newly started task (triggered on `im/task/started`). */
   onTaskStarted(task: ImTaskLike): void {
-    if (!this.config.enabled || this.disposed) return
+    if (!this.config.enabled || this.disposed || this.isExcluded(task.chat)) return
     const summaryParts = [task.title]
     if (task.description) summaryParts.push(task.description)
     this.enqueue({
@@ -126,7 +150,7 @@ export class ChronicleService {
 
   /** Record a router-to-task handoff or steer. */
   recordTaskRouted(task: ImTaskLike, chat: string, detail: string, dedupKey?: string): void {
-    if (!this.config.enabled || this.disposed) return
+    if (!this.config.enabled || this.disposed || this.isExcluded(chat) || this.isExcluded(task.chat)) return
     this.enqueue({
       kind: 'task_routed',
       chat,
@@ -142,6 +166,7 @@ export class ChronicleService {
   onStored(message: ImStoredMessage): void {
     if (!this.config.enabled || this.disposed) return
     if (!message.sender.self) return
+    if (isDirectType(message.chat.ref.type) || this.isExcluded(message.chat.key)) return
     if (isEphemeralSelfMessage(message, this.ephemeral)) return
     const text = message.text.trim()
     if (!text) return
@@ -216,7 +241,10 @@ export class ChronicleService {
     }
     await this.chain.catch(() => {})
     const store = await this.opened
-    const allEntries = [...store.entries.entries()].map(([, v]) => v).sort((a, b) => a.id - b.id)
+    const allEntries = [...store.entries.entries()]
+      .map(([, v]) => v)
+      .filter(entry => !this.isExcluded(entry.chat))
+      .sort((a, b) => a.id - b.id)
     if (allEntries.length === 0) {
       return { answer: '目前工作日志（Chronicle）中还没有任何记录。', entriesScanned: 0, latestId: 0 }
     }
@@ -267,7 +295,7 @@ export class ChronicleService {
       for await (const chunk of prepared.stream({
         ...prepared.config,
         sessionId: store.global.get().sessionSalt,
-        system: CHRONICLE_QUERY_SYSTEM_PROMPT,
+        system: this.prompts?.().query?.trim() || CHRONICLE_QUERY_SYSTEM_PROMPT,
         tools: undefined,
         messages,
         signal,
@@ -411,7 +439,7 @@ export class ChronicleService {
       let text = ''
       for await (const chunk of prepared.stream({
         ...prepared.config,
-        system: COMPACT_SYSTEM_PROMPT,
+        system: this.prompts?.().compact?.trim() || COMPACT_SYSTEM_PROMPT,
         tools: undefined,
         messages: [{ role: 'user', content: [{ type: 'text', text: compactEventInput(item) }] }],
         signal,

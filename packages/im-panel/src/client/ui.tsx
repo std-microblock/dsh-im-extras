@@ -1,14 +1,17 @@
 /**
- * The pieces every view of the management page shares: the page context, the
- * card and table shells, and the small status vocabulary.
+ * The pieces every view of the management page shares: the page context, card and list shells,
+ * copyable identifiers, and reusable form fields.
  *
- * @module dsh-im-agent-plugin/client/ui
+ * @module dsh-im-panel/client/ui
  */
 
 import { createContext, useContext, type ReactNode } from 'react'
+import { IconCopyOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ImPanelCommand, ImPanelState } from '../protocol.ts'
+import { copyText } from './api.ts'
+import { copy } from './copy.ts'
 
-/** What one view is given: the snapshot, the two actions, and the result channel. */
+/** What one view is given: the snapshot, commands, navigation, and toast channel. */
 export interface PageContextValue {
   /** The deployment as the host last reported it. */
   readonly state: ImPanelState
@@ -18,6 +21,8 @@ export interface PageContextValue {
   readonly run: (command: ImPanelCommand) => void
   /** Show one session in the conversation column. */
   readonly openSession: (sessionId: string) => void
+  /** Switch to another tab inside IM 运维. */
+  readonly navigate: (tab: string) => void
   /** Report one line to the operator. */
   readonly toast: (text: string) => void
 }
@@ -33,22 +38,18 @@ export const PageProvider = PageContext.Provider
  */
 export function usePage(): PageContextValue {
   const value = useContext(PageContext)
-  if (value === undefined) throw new Error('im-agent: a page view rendered outside the management page')
+  if (value === undefined) throw new Error('im-panel: a page view rendered outside the management page')
   return value
 }
 
 /**
  * One titled card.
- * @param props.title - the card's heading.
- * @param props.hint - an optional line under the heading.
- * @param props.actions - controls at the heading's trailing edge.
- * @param props.children - the card's body.
- * @returns the card.
  */
-export function Card({ title, hint, actions, children }: {
+export function Card({ title, hint, actions, padded = false, children }: {
   readonly title?: string
   readonly hint?: string
   readonly actions?: ReactNode
+  readonly padded?: boolean
   readonly children: ReactNode
 }): ReactNode {
   const head = title !== undefined || hint !== undefined || actions !== undefined
@@ -56,30 +57,36 @@ export function Card({ title, hint, actions, children }: {
     <section className="im-card">
       {head ? (
         <header className="im-card-head">
-          <div>
+          <div className="im-card-head-text">
             {title === undefined ? null : <h2 className="im-card-title">{title}</h2>}
             {hint === undefined ? null : <p className="im-card-hint">{hint}</p>}
           </div>
           {actions === undefined ? null : <div className="im-card-actions">{actions}</div>}
         </header>
       ) : null}
-      {children}
+      {padded ? <div className="im-card-body">{children}</div> : children}
     </section>
   )
 }
 
 /**
- * One headline number with its label.
- * @param props.label - what the number counts.
- * @param props.value - the number, already formatted.
- * @param props.hint - an optional line under it.
- * @returns the tile.
+ * One headline KPI tile, optionally clickable to jump to a tab.
  */
-export function Stat({ label, value, hint }: {
+export function Stat({ label, value, hint, onClick }: {
   readonly label: string
   readonly value: ReactNode
   readonly hint?: string
+  readonly onClick?: () => void
 }): ReactNode {
+  if (onClick !== undefined) {
+    return (
+      <button type="button" className="im-stat" onClick={onClick}>
+        <span className="im-stat-label">{label}</span>
+        <span className="im-stat-value">{value}</span>
+        {hint === undefined ? null : <span className="im-stat-hint">{hint}</span>}
+      </button>
+    )
+  }
   return (
     <div className="im-stat">
       <span className="im-stat-label">{label}</span>
@@ -91,8 +98,6 @@ export function Stat({ label, value, hint }: {
 
 /**
  * A definition list of key/value rows.
- * @param props.rows - one entry per row: label and value.
- * @returns the list.
  */
 export function KeyValues({ rows }: { readonly rows: readonly (readonly [string, ReactNode])[] }): ReactNode {
   return (
@@ -108,12 +113,32 @@ export function KeyValues({ rows }: { readonly rows: readonly (readonly [string,
 }
 
 /**
+ * Clickable monospace snippet that copies its full raw text on click.
+ */
+export function CopyCode({ label, raw, onCopied }: {
+  readonly label: string
+  readonly raw: string
+  readonly onCopied?: (text: string) => void
+}): ReactNode {
+  return (
+    <button
+      type="button"
+      className="im-copyable"
+      title={`${raw}\n点击复制`}
+      onClick={() => {
+        void copyText(raw).then((ok) => {
+          if (ok) onCopied?.(`${copy.copied}：${label}`)
+        })
+      }}
+    >
+      <span>{label}</span>
+      <IconCopyOutlineRegular size={11} />
+    </button>
+  )
+}
+
+/**
  * A table whose rows the caller builds.
- * @param props.head - column headings, in order.
- * @param props.children - the body rows.
- * @param props.empty - the line to show instead of rows when there are none.
- * @param props.count - how many rows the caller rendered, so `empty` can apply.
- * @returns the table, or the empty line.
  */
 export function Table({ head, count, empty, children }: {
   readonly head: readonly string[]
@@ -138,8 +163,6 @@ export function Table({ head, count, empty, children }: {
 
 /**
  * The line a view shows when it has nothing to draw.
- * @param props.text - what the operator should read.
- * @returns the line.
  */
 export function Empty({ text }: { readonly text: string }): ReactNode {
   return <p className="im-empty">{text}</p>
@@ -147,14 +170,18 @@ export function Empty({ text }: { readonly text: string }): ReactNode {
 
 /**
  * A labelled form field.
- * @param props.label - the field's name.
- * @param props.children - the control.
- * @returns the field.
  */
-export function Field({ label, children }: { readonly label: string, readonly children: ReactNode }): ReactNode {
+export function Field({ label, hint, children }: {
+  readonly label: string
+  readonly hint?: string
+  readonly children: ReactNode
+}): ReactNode {
   return (
     <label className="im-field">
-      <span className="im-field-label">{label}</span>
+      <span className="im-field-label">
+        <span>{label}</span>
+        {hint === undefined ? null : <span className="im-field-hint">{hint}</span>}
+      </span>
       {children}
     </label>
   )

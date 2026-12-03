@@ -71,6 +71,7 @@ export const DispatchConfig = z.object({
   chatNames: z.record(z.string(), z.string()).default({}),
   ambientDebounceMs: natural.max(60000).default(3000),
   maxAutoRepliesPerHour: natural.max(120).default(6),
+  isolateChats: z.boolean().default(false),
   chronicle: chronicleConfig,
 }) satisfies z.ZodType<DispatchConfigShape, unknown>
 

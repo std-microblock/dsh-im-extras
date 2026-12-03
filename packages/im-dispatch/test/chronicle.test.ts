@@ -137,3 +137,34 @@ test('Chronicle bulk-evicts oldest ~25% sealed chunks once maxEntries is exceede
 
   await harness.host.dispose()
 })
+
+test('Chronicle never records tasks, routes, or bot replies from direct/private chats', async () => {
+  const harness = boot()
+  const dmKey = 'fake:bot|user:owner-secret'
+
+  await harness.receive('私聊作业', {
+    chatKey: dmKey,
+    chat: { key: dmKey, bot: 'fake:bot', ref: { id: 'user:owner-secret', type: 'direct' }, source: 'qq' },
+    addressed: true,
+  })
+  const dmRouter = harness.agent(harness.router(dmKey).sessionId)
+  const dmTask = await harness.host.startTask(dmRouter, { title: '私聊作业表单' }, 'dm-t1')
+  harness.chronicle.onTaskStarted(dmTask)
+  harness.chronicle.recordTaskRouted(dmTask, dmKey, '我的真实姓名与学号', 'dm-route-1')
+  harness.chronicle.onStored(harness.im.store('已收到私聊材料', {
+    chatKey: dmKey,
+    chat: { key: dmKey, bot: 'fake:bot', ref: { id: 'user:owner-secret', type: 'direct' }, source: 'qq' },
+    sender: { id: 'bot', name: 'Bot', isBot: true, self: true },
+  }))
+
+  // A normal group reply MUST still enter Chronicle.
+  await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: '群聊公开结论' }, children: [] })
+  await harness.chronicle.flush()
+
+  const status = await harness.chronicle.status()
+  assert.equal(status.entries, 1)
+  assert.equal(status.recent[0]?.chat, CHAT_KEY)
+  assert.doesNotMatch(JSON.stringify(status.recent), /私聊|学号|owner-secret/)
+
+  await harness.host.dispose()
+})

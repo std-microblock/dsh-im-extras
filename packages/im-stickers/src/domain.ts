@@ -6,6 +6,7 @@
  */
 import { z } from 'zod'
 import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage-domain'
+import type { AutoConfig, ClassifyConfig, StickerType } from './config.ts'
 
 /** Where a collected sticker was first seen. */
 export interface StickerOrigin {
@@ -57,6 +58,18 @@ export interface StickerChatOverride {
   updatedAt: number
 }
 
+/** Global sticker settings saved from the panel; present fields override the deployment config seed. */
+export interface StickerSettingsOverride {
+  types?: StickerType[]
+  minWeight?: number
+  auto?: Partial<AutoConfig>
+  classify?: Partial<ClassifyConfig>
+  prompt?: boolean
+  stickerPrompt?: string
+  classifyPrompt?: string
+  updatedAt: number
+}
+
 const recordSchema = z.looseObject({
   id: z.number().int().positive(),
   key: z.string(),
@@ -88,6 +101,10 @@ const overrideSchema = z.looseObject({
   updatedAt: z.number(),
 })
 
+const settingsSchema = z.looseObject({
+  updatedAt: z.number(),
+})
+
 /** The `im_stickers` storage domain. */
 export const imStickersDomain = defineDomain({
   name: 'im_stickers',
@@ -96,6 +113,7 @@ export const imStickersDomain = defineDomain({
   tables: {
     stickers: domainTable<string, StickerRecord>(recordSchema as unknown as z.ZodType<StickerRecord>),
     chats: domainTable<string, StickerChatOverride>(overrideSchema as unknown as z.ZodType<StickerChatOverride>),
+    settings: domainTable<string, StickerSettingsOverride>(settingsSchema as unknown as z.ZodType<StickerSettingsOverride>),
   },
 })
 

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { CHRONICLE_PATH, ImPanelService, PANEL_PATH, TAB_PATH, commandOf } from '../src/index.ts'
+import { CHRONICLE_PATH, ImPanelService, PANEL_PATH, PROMPTS_PATH, TAB_PATH, commandOf } from '../src/index.ts'
 
 const ORIGIN = 'http://gui.invalid'
 
@@ -187,4 +187,97 @@ test('extension tabs answer JSON reads and commands, raw fetches, and leave with
 
   await fiber.dispose()
   assert.deepEqual(panel.tabs(), [])
+})
+
+test('prompts route inspects and overrides systemPrompt sections and dispatch prompts', async () => {
+  const ctx = new Context()
+  const storeMap = new Map<string, unknown>()
+  ctx.provide('storageDomain' as never, {
+    open: async () => ({
+      table: () => ({
+        get: (key: string) => storeMap.get(key),
+        put: async (key: string, value: unknown) => { storeMap.set(key, value) },
+        delete: async (key: string) => storeMap.delete(key),
+      }),
+      close: async () => {},
+    }),
+  } as never)
+
+  const baseSections = [
+    { name: 'deployment:persona-prefix', order: 0, text: 'Seed prefix {{model}}', interpolate: true },
+    { name: 'deployment:persona-suffix', order: 10200, text: 'Seed suffix', interpolate: true },
+    { name: 'im-card:quick-replies', order: 9100, text: 'Card guidance', interpolate: false },
+  ]
+  const fakeSystemPrompt = {
+    assemble: async () => {
+      const initial = { sections: baseSections.map(s => ({ ...s })), contexts: [], variables: { model: 'deepseek' } }
+      return await (ctx as unknown as {
+        waterfall(name: string, a: unknown, b: unknown, fallback: () => Promise<unknown>): Promise<unknown>
+      }).waterfall('system-prompt/assemble', initial, {}, async () => initial)
+    },
+  }
+  ctx.provide('systemPrompt' as never, fakeSystemPrompt as never)
+
+  let savedDispatch: Record<string, string> | null = null
+  ctx.provide('imDispatch' as never, {
+    promptConfig: async () => ({
+      effective: { main: savedDispatch?.main ?? 'default-main', worker: 'default-worker', chronicleCompact: 'c', chronicleQuery: 'q' },
+      seed: {},
+      saved: savedDispatch ? { ...savedDispatch, updatedAt: 1 } : null,
+      builtin: { main: 'default-main', worker: 'default-worker', chronicleCompact: 'c', chronicleQuery: 'q' },
+      extensions: { router: [], worker: [] },
+    }),
+    setPrompts: async (patch: { main?: string | null; reset?: boolean }) => {
+      savedDispatch = patch.reset ? null : (patch.main ? { main: patch.main } : null)
+      return await (ctx.get('imDispatch') as { promptConfig(): Promise<unknown> }).promptConfig()
+    },
+  } as never)
+
+  const panel = new ImPanelService(ctx)
+  // Wait a tick for async storageDomain open
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const initial = await json(await panel.handle(new Request(`${ORIGIN}${PROMPTS_PATH}`)))
+  assert.equal(initial.system.available, true)
+  assert.equal(initial.system.personaPrefix.seed, 'Seed prefix {{model}}')
+  assert.equal(initial.dispatch.effective.main, 'default-main')
+
+  // Rejects unknown template variables in personaPrefix
+  const badVar = await json(await panel.handle(new Request(`${ORIGIN}${PROMPTS_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'save-system', personaPrefix: 'Hi {{nope}}' }),
+  })))
+  assert.equal(badVar.ok, false)
+  assert.match(badVar.text, /未注册的变量/)
+
+  // Accepts valid override and applies it during assembly
+  const saved = await json(await panel.handle(new Request(`${ORIGIN}${PROMPTS_PATH}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'save-system',
+      personaPrefix: 'Custom {{model}}',
+      extraPrompt: 'Extra rule',
+      sectionOverrides: { 'im-card:quick-replies': 'Custom cards' },
+    }),
+  })))
+  assert.equal(saved.ok, true)
+  const assembled = await fakeSystemPrompt.assemble() as { sections: { name: string; text: string }[] }
+  assert.equal(assembled.sections.find(s => s.name === 'deployment:persona-prefix')?.text, 'Custom {{model}}')
+  assert.equal(assembled.sections.find(s => s.name === 'im-panel:custom-prompt')?.text, 'Extra rule')
+  assert.equal(assembled.sections.find(s => s.name === 'im-card:quick-replies')?.text, 'Custom cards')
+
+  // Saves dispatch prompt
+  const dispRes = await json(await panel.handle(new Request(`${ORIGIN}${PROMPTS_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'save-dispatch', main: 'New router prompt' }),
+  })))
+  assert.equal(dispRes.ok, true)
+  assert.equal(dispRes.state.dispatch.effective.main, 'New router prompt')
+
+  // Resets system prompt overrides
+  const resetRes = await json(await panel.handle(new Request(`${ORIGIN}${PROMPTS_PATH}`, {
+    method: 'POST', body: JSON.stringify({ action: 'reset-system' }),
+  })))
+  assert.equal(resetRes.ok, true)
+  const afterReset = await fakeSystemPrompt.assemble() as { sections: { name: string; text: string }[] }
+  assert.equal(afterReset.sections.find(s => s.name === 'deployment:persona-prefix')?.text, 'Seed prefix {{model}}')
+  assert.equal(afterReset.sections.find(s => s.name === 'im-panel:custom-prompt'), undefined)
 })

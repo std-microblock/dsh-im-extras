@@ -29,6 +29,7 @@ export interface PanelClient {
   tab(definition: {
     id: string
     title: string
+    description?: string
     order?: number
     icon?: ComponentType<{ size?: number; className?: string }>
     component: ComponentType<TabProps>

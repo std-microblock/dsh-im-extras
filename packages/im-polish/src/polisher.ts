@@ -91,6 +91,7 @@ export async function decide(
   else {
     const system = polishSystem({
       style: input.style, subs, markdown: input.markdown, marker, allowSkip, note: input.note,
+      ...config.systemPrompt ? { template: config.systemPrompt } : {},
     })
     let feedback: { attempt: string; similar: string; score: number } | undefined
     const rounds = repeat.retry ? 2 : 1
@@ -104,6 +105,7 @@ export async function decide(
           user: polishUser({
             transcript: input.transcript, botRecent: input.botRecent, draft: input.draft, marker, allowSkip,
             ...feedback === undefined ? {} : { feedback },
+            ...config.userPrompt ? { template: config.userPrompt } : {},
           }),
           temperature: config.model.temperature,
           reasoningEffort: config.model.reasoningEffort,

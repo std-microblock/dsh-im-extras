@@ -9,7 +9,10 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { newQuickJSWASMModule, type QuickJSWASMModule } from '@tootallnate/quickjs-emscripten'
-import { EphemeralTracker, isEphemeralSelfMessage, type ChronicleQueryResult, type ChronicleService, type ChronicleStatus } from './chronicle/index.ts'
+import {
+  CHRONICLE_QUERY_SYSTEM_PROMPT, COMPACT_SYSTEM_PROMPT, EphemeralTracker, isEphemeralSelfMessage,
+  type ChronicleQueryResult, type ChronicleService, type ChronicleStatus,
+} from './chronicle/index.ts'
 import type {
   AgentLike, ChatRefLike, ContentBlockLike, DispatchIm, ImBindingLike, ImChatLike, ImCompositionLike, ImHostedRecord,
   ImMessageEventLike, ImOutcomeLike, ImReactionEventLike, ImSessionSpecLike, ImStoredMessage, ImTaskLike,
@@ -19,10 +22,12 @@ import type {
 import {
   BY, DISPATCHER_CHAT_PREFIX, DISPATCHER_KEY, DISPATCHER_OWNER, DISPATCHER_TOPIC_PREFIX, isRouterKey, routerKeyOf,
   type ChatConfigView, type ChatReplyMode, type ChatWakeMode, type ConfigureChatRequest, type DispatchConfig,
-  type MessageRefInput, type MessageView, type RouteRuleMode, type RouteRuleRequest, type RouteRuleView,
-  type RuleSearch, type RuleSearchRequest, type TaskRequest,
+  type DispatchPromptsPatch, type DispatchPromptsView, type MessageRefInput, type MessageView, type RouteRuleMode,
+  type RouteRuleRequest, type RouteRuleView, type RuleSearch, type RuleSearchRequest, type TaskRequest,
 } from './api.ts'
-import { dispatchDomain, dispatchStore, type DispatchChat, type DispatchStore, type RouteRule } from './domain.ts'
+import {
+  dispatchDomain, dispatchStore, type DispatchChat, type DispatchStore, type PromptOverrides, type RouteRule,
+} from './domain.ts'
 import { ImError, messageKey, operationId, splitKey } from './im.ts'
 import { DEFAULT_DISPATCHER_PROMPT, workerPrompt } from './prompt.ts'
 import { RuleEngine, ruleInput, type RuleInput, type RuleOutcome } from './rules.ts'
@@ -144,6 +149,20 @@ function dropRecordKey<V>(map: Record<string, V> | undefined, key: string): Reco
 
 function isDirectType(type: string): boolean {
   return type === 'direct' || type === 'private'
+}
+
+/**
+ * Extract the 32-byte sender fingerprint (`[16..47]`) from a 96-byte QQ `REFIDX_<base64>` index.
+ * QQ's official bot sometimes returns a different `[0..15]` message block in `POST /messages` (`ext_info.ref_idx`)
+ * than in a later inbound `ref_msg_idx`, breaking exact alias lookups; the `[16..47]` sender block stays stable
+ * across every message from one sender, letting us recover replies to the bot even on cold restarts.
+ */
+function qqRefIdxSenderBlock(id: string | undefined): string | undefined {
+  if (id === undefined || !id.startsWith('REFIDX_')) return undefined
+  const decoded = Buffer.from(id.slice(7), 'base64')
+  if (decoded.length !== 96) return undefined
+  const block = decoded.subarray(16, 48)
+  return block.some(byte => byte !== 0) ? block.toString('hex') : undefined
 }
 
 /** Whether a message carries a thread or root reference matching `binding.thread`. */
@@ -359,9 +378,11 @@ export class DispatchHost {
   private readonly chatNameProbedAt = new Map<string, number>()
   private readonly ambientTimers = new Map<string, {
     timer: ReturnType<typeof setTimeout>
+    firstAt: number
     message?: ImStoredMessage
     router: ImHostedRecord
   }>()
+  private readonly botRefIdxBlocks = new Map<string, string>()
   private readonly pendingRouterReactions = new Map<string, PendingReaction[]>()
   private readonly taskReactionTimers = new Map<number, {
     timer: ReturnType<typeof setTimeout>
@@ -372,6 +393,7 @@ export class DispatchHost {
   private readonly routerWakeKind = new Map<string, RouterWakeKind>()
   private readonly routerLastBatchLastMsg = new Map<string, ImStoredMessage>()
   private readonly proactiveReplies = new Map<string, number[]>()
+  private promptOverrides: PromptOverrides | undefined
   private lastRouterKey: string | undefined
   private disposed = false
   private chain: Promise<unknown> = Promise.resolve()
@@ -988,6 +1010,11 @@ export class DispatchHost {
       return sender.isBot === true && Boolean(sender.id) && botId.endsWith(`:${sender.id}`)
     }
     if (message.quote.sender !== undefined) return matchesSelf(message.quote.sender)
+    const quoteRefBlock = qqRefIdxSenderBlock(splitKey(message.quote.key).id)
+    if (quoteRefBlock !== undefined) {
+      const selfBlock = this.selfRefIdxBlock(message.chat.key, botId)
+      if (selfBlock !== undefined && quoteRefBlock === selfBlock) return true
+    }
     if (bot?.getMessage === undefined) return false
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -1041,11 +1068,84 @@ export class DispatchHost {
   prompt(agent?: AgentLike): string {
     const role = this.peek(agent)
     if (role === undefined) return ''
+    const saved = this.promptOverrides
     const base = role.kind === 'dispatcher'
-      ? this.config.prompts.main ?? DEFAULT_DISPATCHER_PROMPT
-      : this.config.prompts.worker ?? workerPrompt(this.config.workerOutput !== 'none')
+      ? (saved?.main?.trim() ? saved.main : (this.config.prompts.main ?? DEFAULT_DISPATCHER_PROMPT))
+      : (saved?.worker?.trim() ? saved.worker : (this.config.prompts.worker ?? workerPrompt(this.config.workerOutput !== 'none')))
     const extra = this.hooks.prompts?.(role.kind === 'dispatcher' ? 'router' : 'worker') ?? []
     return [base, ...extra.filter(text => text.trim() !== '')].join('\n\n')
+  }
+
+  /** Runtime Chronicle prompt overrides, read by ChronicleService. */
+  chroniclePrompts(): { compact?: string; query?: string } {
+    const saved = this.promptOverrides
+    return {
+      ...saved?.chronicleCompact?.trim() ? { compact: saved.chronicleCompact } : {},
+      ...saved?.chronicleQuery?.trim() ? { query: saved.chronicleQuery } : {},
+    }
+  }
+
+  /** Snapshot of dispatch & Chronicle prompt settings for the operator panel. */
+  async panelPromptConfig(): Promise<DispatchPromptsView> {
+    await this.opened
+    const saved = this.promptOverrides
+    const builtinWorker = workerPrompt(this.config.workerOutput !== 'none')
+    const effectiveMain = saved?.main?.trim() ? saved.main : (this.config.prompts.main ?? DEFAULT_DISPATCHER_PROMPT)
+    const effectiveWorker = saved?.worker?.trim() ? saved.worker : (this.config.prompts.worker ?? builtinWorker)
+    const effectiveCompact = saved?.chronicleCompact?.trim() ? saved.chronicleCompact : COMPACT_SYSTEM_PROMPT
+    const effectiveQuery = saved?.chronicleQuery?.trim() ? saved.chronicleQuery : CHRONICLE_QUERY_SYSTEM_PROMPT
+    return {
+      effective: {
+        main: effectiveMain,
+        worker: effectiveWorker,
+        chronicleCompact: effectiveCompact,
+        chronicleQuery: effectiveQuery,
+      },
+      seed: {
+        ...this.config.prompts.main === undefined ? {} : { main: this.config.prompts.main },
+        ...this.config.prompts.worker === undefined ? {} : { worker: this.config.prompts.worker },
+      },
+      saved: saved === undefined ? null : { ...saved },
+      builtin: {
+        main: DEFAULT_DISPATCHER_PROMPT,
+        worker: builtinWorker,
+        chronicleCompact: COMPACT_SYSTEM_PROMPT,
+        chronicleQuery: CHRONICLE_QUERY_SYSTEM_PROMPT,
+      },
+      extensions: {
+        router: (this.hooks.prompts?.('router') ?? []).filter(text => text.trim() !== ''),
+        worker: (this.hooks.prompts?.('worker') ?? []).filter(text => text.trim() !== ''),
+      },
+    }
+  }
+
+  /** Persist dispatch & Chronicle prompt overrides (`null` or empty string clears back to deployment seed/built-in). */
+  async panelSetPrompts(patch: DispatchPromptsPatch): Promise<DispatchPromptsView> {
+    const { store } = await this.opened
+    await this.serial(async () => {
+      if (patch.reset === true) {
+        await store.settings.delete('prompts')
+        this.promptOverrides = undefined
+        return
+      }
+      const next: Partial<PromptOverrides> = { ...this.promptOverrides }
+      for (const key of ['main', 'worker', 'chronicleCompact', 'chronicleQuery'] as const) {
+        if (!(key in patch)) continue
+        const value = patch[key]
+        if (value === null || value === undefined || value.trim() === '') delete next[key]
+        else next[key] = value
+      }
+      delete next.updatedAt
+      if (Object.keys(next).length === 0) {
+        await store.settings.delete('prompts')
+        this.promptOverrides = undefined
+      } else {
+        const stored: PromptOverrides = { ...next, updatedAt: this.now() }
+        await store.settings.put('prompts', stored)
+        this.promptOverrides = stored
+      }
+    })
+    return await this.panelPromptConfig()
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -1077,14 +1177,16 @@ export class DispatchHost {
           '当前群处于 replyMode="mention_only" 模式，未 @ 机器人时禁止调用 router_reply 主动发言。请改用 create_task / route_messages_to_task / steer_task 派发任务（由 Worker 在 Thread 回复），或直接结束本轮保持沉默。',
         )
       }
-      const cutoff = this.now() - PROACTIVE_WINDOW_MS
-      proactiveHistory = (this.proactiveReplies.get(chat) ?? []).filter(ts => ts > cutoff)
-      this.proactiveReplies.set(chat, proactiveHistory)
-      if (proactiveHistory.length >= this.config.maxAutoRepliesPerHour) {
-        throw new ImError(
-          'capacity',
-          `当前群过去 1 小时内主动发言已达上限（${this.config.maxAutoRepliesPerHour} 次/小时），本次请保持沉默。`,
-        )
+      if (this.config.maxAutoRepliesPerHour > 0) {
+        const cutoff = this.now() - PROACTIVE_WINDOW_MS
+        proactiveHistory = (this.proactiveReplies.get(chat) ?? []).filter(ts => ts > cutoff)
+        this.proactiveReplies.set(chat, proactiveHistory)
+        if (proactiveHistory.length >= this.config.maxAutoRepliesPerHour) {
+          throw new ImError(
+            'capacity',
+            `当前群过去 1 小时内主动发言已达上限（${this.config.maxAutoRepliesPerHour} 次/小时），本次请保持沉默。`,
+          )
+        }
       }
     }
 
@@ -1166,7 +1268,7 @@ export class DispatchHost {
     return task
   }
 
-  /** Route messages (local or cross-chat) to any active dispatch task. */
+  /** Route messages (local or cross-chat) to any active dispatch task visible to the caller. */
   async routeToTask(
     caller: AgentLike, id: number, refs: readonly MessageRefInput[],
   ): Promise<{ task: ImTaskLike; messages: ImStoredMessage[] }> {
@@ -1174,7 +1276,12 @@ export class DispatchHost {
     const role = this.dispatcherOf(caller)
     if (refs.length === 0) throw new ImError('capacity', 'Route at least one message to a task.')
     const owned = this.tasks.get(id)
-    if (owned === undefined || !this.isDispatchTask(owned)) {
+    const callerChat = this.homeChatOf(role.record)
+    if (
+      owned === undefined
+      || !this.isDispatchTask(owned)
+      || (callerChat !== undefined && !this.isTaskVisibleInChat(owned, callerChat))
+    ) {
       throw new ImError('access', `This session has no task #${id}.`)
     }
     const messages = refs.map(ref => this.lookup(this.chatOf(role.record, ref.chat), ref.message))
@@ -1212,7 +1319,12 @@ export class DispatchHost {
     const body = text.trim()
     if (!body) throw new ImError('capacity', 'steer_task text must not be empty.')
     const task = this.tasks.get(id)
-    if (task === undefined || !this.isDispatchTask(task)) {
+    const callerChat = this.homeChatOf(role.record)
+    if (
+      task === undefined
+      || !this.isDispatchTask(task)
+      || (callerChat !== undefined && !this.isTaskVisibleInChat(task, callerChat))
+    ) {
       throw new ImError('access', `This session has no task #${id}.`)
     }
     const trigger = this.activeTriggerOf(role.record.sessionId)
@@ -1324,19 +1436,26 @@ export class DispatchHost {
 
   async removeRule(caller: AgentLike, id: number): Promise<RouteRuleView> {
     const role = this.roleOf(caller)
-    return await this.removeRuleFor(role.kind === 'worker' ? role.task : undefined, id)
+    const callerChat = role.kind === 'dispatcher' ? this.homeChatOf(role.record) : undefined
+    return await this.removeRuleFor(role.kind === 'worker' ? role.task : undefined, id, callerChat)
   }
 
   async panelRemoveRule(id: number): Promise<RouteRuleView> {
     return await this.removeRuleFor(undefined, id)
   }
 
-  private async removeRuleFor(own: ImTaskLike | undefined, id: number): Promise<RouteRuleView> {
+  private async removeRuleFor(own: ImTaskLike | undefined, id: number, callerChat?: string): Promise<RouteRuleView> {
     const { store } = await this.opened
     const { rule, task } = await this.serial(async () => {
       const rule = own === undefined ? store.rules.get(String(id)) : this.ownedRule(store, own, id)
       const task = rule === undefined ? undefined : this.tasks.get(rule.task)
-      if (rule === undefined || task === undefined) throw new ImError('access', `No route rule #${id} exists.`)
+      if (
+        rule === undefined
+        || task === undefined
+        || (own === undefined && callerChat !== undefined && !this.isTaskVisibleInChat(task, callerChat))
+      ) {
+        throw new ImError('access', `No route rule #${id} exists.`)
+      }
       await store.rules.delete(String(id))
       this.failures.delete(id)
       return { rule, task }
@@ -1354,9 +1473,13 @@ export class DispatchHost {
   async listRules(caller: AgentLike): Promise<RouteRuleView[]> {
     const { store } = await this.opened
     const role = this.roleOf(caller)
+    const callerChat = role.kind === 'dispatcher' ? this.homeChatOf(role.record) : undefined
     const tasks = role.kind === 'worker'
       ? [role.task]
-      : this.tasks.list().filter(task => this.isDispatchTask(task))
+      : this.tasks.list().filter(task => (
+        this.isDispatchTask(task)
+        && (callerChat === undefined || this.isTaskVisibleInChat(task, callerChat))
+      ))
     return tasks.flatMap(task => this.rulesOf(store, task.id).map(rule => this.view(rule, task)))
       .sort((left, right) => left.id - right.id)
   }
@@ -1422,8 +1545,12 @@ export class DispatchHost {
 
   async listTasks(caller: AgentLike): Promise<ImTaskLike[]> {
     await this.opened
-    this.dispatcherOf(caller)
-    return this.tasks.list().filter(task => this.isDispatchTask(task))
+    const role = this.dispatcherOf(caller)
+    const callerChat = this.homeChatOf(role.record)
+    return this.tasks.list().filter(task => (
+      this.isDispatchTask(task)
+      && (callerChat === undefined || this.isTaskVisibleInChat(task, callerChat))
+    ))
   }
 
   /** Update persistent per-chat wake/reply policy and ambient watch topics from a Router. */
@@ -1602,9 +1729,41 @@ export class DispatchHost {
     return this.triggerOf(routerSessionId)
   }
 
+  /** Whether `chatKey` names a private/direct chat (from stored metadata, live IM host, or platform id prefix). */
+  isDirectChat(chatKey: string): boolean {
+    const stored = this.chats.get(chatKey)
+    if (stored !== undefined) return isDirectType(stored.type)
+    const live = this.im.chat?.(chatKey)
+    if (live !== undefined) return isDirectType(live.ref.type)
+    const id = splitKey(chatKey).id
+    return id.startsWith('user:') || id.startsWith('dm:') || id.startsWith('p2p:')
+  }
+
+  /** Home chat key bound to a hosted session record, if any. */
+  private homeChatOf(record: ImHostedRecord): string | undefined {
+    const taskChat = this.tasks.of(record.sessionId)?.chat
+    if (taskChat !== undefined) return taskChat
+    return record.bindings.find(b => b.home === true)?.chat ?? record.bindings[0]?.chat
+  }
+
+  /**
+   * Whether `task` may be exposed to (or acted upon from) `currentChatKey`.
+   * Direct/private-chat tasks are NEVER exposed to any other chat; when `isolateChats` is true, every chat sees only
+   * tasks belonging to or explicitly bound to that chat.
+   */
+  private isTaskVisibleInChat(task: ImTaskLike, currentChatKey: string): boolean {
+    if (task.chat === currentChatKey) return true
+    const worker = this.im.sessions.get(task.session)
+    if (worker?.bindings.some(b => b.chat === currentChatKey) === true) return true
+    if (this.config.isolateChats) return false
+    if (this.isDirectChat(task.chat)) return false
+    return true
+  }
+
   private hasWatchedTasks(chatKey: string): boolean {
     return this.tasks.list().some(task => {
       if (!this.isDispatchTask(task)) return false
+      if (!this.isTaskVisibleInChat(task, chatKey)) return false
       if (!task.wantedTopics || task.wantedTopics.length === 0) return false
       if (task.topicScope === 'all') return true
       const worker = this.im.sessions.get(task.session)
@@ -1626,11 +1785,34 @@ export class DispatchHost {
     this.scheduleRouterDebounce(router, message)
   }
 
+  private selfRefIdxBlock(chatKey: string, botId: string): string | undefined {
+    const cached = this.botRefIdxBlocks.get(botId)
+    if (cached !== undefined) return cached
+    const own = this.im.history.before(chatKey, Number.MAX_SAFE_INTEGER, 200, item => item.sender.self)
+    for (let i = own.length - 1; i >= 0; i--) {
+      const aliases = own[i]!.aliases
+      if (aliases === undefined) continue
+      for (const alias of aliases) {
+        const block = qqRefIdxSenderBlock(alias)
+        if (block !== undefined) {
+          this.botRefIdxBlocks.set(botId, block)
+          return block
+        }
+      }
+    }
+    return undefined
+  }
+
   private scheduleRouterDebounce(router: ImHostedRecord, message: ImStoredMessage | undefined): void {
     const prev = this.ambientTimers.get(router.key)
     if (prev !== undefined) clearTimeout(prev.timer)
     const carriedMessage = message ?? prev?.message
-    const delay = this.config.ambientDebounceMs
+    const now = this.now()
+    const firstAt = prev?.firstAt ?? now
+    const baseDelay = this.config.ambientDebounceMs
+    const maxWait = Math.min(Math.max(baseDelay * 2, baseDelay), 120_000)
+    const remaining = Math.max(0, maxWait - (now - firstAt))
+    const delay = Math.min(baseDelay, remaining)
     const timer = setTimeout(() => {
       this.ambientTimers.delete(router.key)
       void this.flushRouterWake(router, carriedMessage).catch(error => {
@@ -1640,6 +1822,7 @@ export class DispatchHost {
     timer.unref?.()
     this.ambientTimers.set(router.key, {
       timer,
+      firstAt,
       ...carriedMessage === undefined ? {} : { message: carriedMessage },
       router,
     })
@@ -1910,6 +2093,7 @@ export class DispatchHost {
     const engine = new RuleEngine(await quickjs(),
       { timeoutMs: this.config.ruleTimeoutMs, memoryBytes: this.config.ruleMemoryBytes })
     const store = dispatchStore(await this.storage.open(dispatchDomain))
+    this.promptOverrides = store.settings.get('prompts')
     for (const [chat, record] of store.chats.entries()) {
       this.chats.set(chat, record)
       if (record.type !== 'topic') {
@@ -2100,7 +2284,9 @@ export class DispatchHost {
         return { delta: [] as ImStoredMessage[], reactions: pendingReactions, truncated: false, empty: true, taskBlock: '' }
       }
 
-      const allTasks = this.tasks.list().filter(task => this.isDispatchTask(task))
+      const allTasks = this.tasks.list().filter(task => (
+        this.isDispatchTask(task) && this.isTaskVisibleInChat(task, chatKey)
+      ))
       const prevTasks = topicThreadId === undefined ? current.deliveredTasks : current.topicTaskCursors?.[topicThreadId]
       const prevFloorId = (topicThreadId === undefined
         ? current.deliveredTaskFloorId
@@ -2169,8 +2355,11 @@ export class DispatchHost {
           '<ambient-notice>这是一次未 @ 机器人的旁路监听唤醒（trigger="ambient"，当前群 replyMode="mention_only"）。本批增量消息是群里发生的全部内容（含群友之间、别的机器人、告警广播），其中 @ 别人（包括 @ 其他 bot）的消息不是在叫你，`trigger="direct"` 才是唯一判据。请检查本批未读消息是否命中本群 watch-topics / watch-note 或某任务的 wantedTopics：若命中，调用 create_task / route_messages_to_task / steer_task 处理；若未命中，不要调用任何工具，直接结束本轮保持沉默。禁止在此模式下调用 router_reply。</ambient-notice>',
         )
       } else {
+        const limitNote = this.config.maxAutoRepliesPerHour > 0
+          ? `（上限 ${this.config.maxAutoRepliesPerHour} 次/小时）`
+          : ''
         headerLines.push(
-          `<ambient-notice>这是一次未 @ 机器人的主动模式唤醒（trigger="ambient"，当前群 replyMode="proactive"）。请结合 watch-topics / watch-note / reply-policy 与上下文判断是否介入：简单闲聊/通用常识/Chronicle 已知结论可用 router_reply 简短回复（上限 ${this.config.maxAutoRepliesPerHour} 次/小时）；若需查 Wiki、代码、文档、日志或调 skill 才能答准，请调 create_task 由 Worker 在话题调查回复，不要靠猜调用 router_reply；无需介入则不调工具直接沉默结束。</ambient-notice>`,
+          `<ambient-notice>这是一次未 @ 机器人的主动模式唤醒（trigger="ambient"，当前群 replyMode="proactive"）。默认保持沉默：只有消息明确命中本群 reply-policy、watch-topics / watch-note，或在直接延续你刚说过的对话时才介入；拿不准或与你无关的群友闲聊/吐槽/截图，不要调用任何工具直接结束。确需介入时：当场确有把握的简短回复用 router_reply${limitNote}；需查 Wiki、代码、文档、日志或调 skill 才能答准的，调 create_task 由 Worker 在话题调查回复，不要靠猜调用 router_reply。</ambient-notice>`,
         )
       }
     }
@@ -2546,7 +2735,13 @@ export class DispatchHost {
     const wanted = token?.trim() ?? ''
     if (wanted !== '') {
       for (const chat of this.chats.keys()) {
-        if (chat === wanted || splitKey(chat).id === wanted) return chat
+        if (chat === wanted || splitKey(chat).id === wanted) {
+          const bound = record.bindings.length === 0 || record.bindings.some(b => b.chat === chat)
+          if (!bound && (this.config.isolateChats || this.isDirectChat(chat))) {
+            throw new ImError('access', `This session cannot access chat ${wanted}.`)
+          }
+          return chat
+        }
       }
       throw new ImError('access', `No chat ${wanted} has reached dispatch; use the chat key of the arriving context.`)
     }

@@ -19,12 +19,16 @@
  */
 import type { ImApi, ImChatKey, ImMessage, ImOutgoing } from '@deepseek-ai/dsh-im'
 import type { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
-import { resolveChat, type PolishConfig, type ResolvedChatConfig, type RuleSubject } from './config.ts'
+import {
+  DEFAULT_MAIN_STYLE, DEFAULT_SUB_STYLES, mergePolishConfig, resolveChat,
+  type PolishConfig, type PolishConfigOverride, type ResolvedChatConfig, type RuleSubject, type StyleConfig,
+} from './config.ts'
 import { textContent } from './content.ts'
-import { imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord } from './domain.ts'
+import { imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord, type PolishSettingsOverride } from './domain.ts'
 import type { Complete } from './llm.ts'
 import { tooLongMessage, usesMarkdown } from './markdown.ts'
 import { decide, type PolishOutcome } from './polisher.ts'
+import { DEFAULT_POLISH_SYSTEM_TEMPLATE, DEFAULT_POLISH_USER_TEMPLATE } from './prompt.ts'
 
 /** What the host needs from its surroundings; the service passes the live services, a test passes stubs. */
 export interface PolishHostDeps {
@@ -58,6 +62,32 @@ export interface PolishStats {
   dropped: number
   /** Kept reasons and how often each occurred. */
   reasons: Record<string, number>
+}
+
+/** Patch for updating global polish settings from the panel; `null` clears a field back to the deployment seed. */
+export type PolishSettingsPatch = {
+  [K in keyof PolishConfigOverride]?: PolishConfigOverride[K] | null
+} & { reset?: boolean }
+
+/** Snapshot of polish settings returned to the panel. */
+export interface PolishSettingsView {
+  effective: PolishConfig
+  seed: PolishConfig
+  saved: PolishSettingsOverride | null
+  builtin: {
+    main: string
+    subs: string[]
+    systemPrompt: string
+    userPrompt: string
+  }
+}
+
+/** Patch for one chat's override (`null` clears a field back to default). */
+export interface ChatOverridePatch {
+  enabled?: boolean | null
+  style?: Partial<StyleConfig> | null
+  note?: string | null
+  clear?: boolean
 }
 
 /** Messages the bot sent recently but the store may not have yet, per chat. */
@@ -109,7 +139,8 @@ export class PolishHost {
     if (text === undefined) return
     const subject = this.subjectOf(outgoing.chat, outgoing.options.session)
     const draft = text.text.trim()
-    const { limits } = this.config
+    const cfg = this.effectiveConfig()
+    const { limits } = cfg
     const refused = this.ceiling(draft, text.markdown)
     if (refused !== undefined) {
       outgoing.drop = refused
@@ -151,43 +182,53 @@ export class PolishHost {
   ceiling(value: string, markdown: boolean): string | undefined {
     const text = value.trim()
     if (markdown && usesMarkdown(text)) return undefined
-    const { maxTextChars } = this.config.limits
+    const { maxTextChars } = this.effectiveConfig().limits
     return charCount(text) > maxTextChars ? tooLongMessage(charCount(text), maxTextChars) : undefined
   }
 
   /**
-   * What the polish would do with one text in one chat, without sending or recording anything (panel preview).
-   * @param chat - the chat key.
+   * What the polish would do with one text in one chat (or globally when `chat` is empty), without sending or recording anything (panel preview).
+   * @param chat - the chat key (empty string previews global style without chat context).
    * @param draft - the text.
    * @param session - optional sending session (route and rule matching).
    * @returns the decision.
    */
-  async preview(chat: ImChatKey, draft: string, session?: string): Promise<PolishOutcome> {
-    const subject = this.subjectOf(chat, session)
+  async preview(chat: ImChatKey | '', draft: string, session?: string): Promise<PolishOutcome> {
     const text = draft.trim()
     // The preview answers the same question a send would, ceiling included.
     const refused = this.ceiling(text, false)
     if (refused !== undefined) {
       return { action: 'dropped', text, reason: 'too-long', dropMessage: refused, subs: [], attempts: [] }
     }
+    const cfg = this.effectiveConfig()
+    if (chat === '') {
+      const chatConfig: ResolvedChatConfig = {
+        enabled: cfg.enabled,
+        style: { ...cfg.style, subs: [...cfg.style.subs] },
+        note: cfg.note?.trim() ?? '',
+      }
+      return this.decideFor('', text, false, chatConfig, session)
+    }
+    const subject = this.subjectOf(chat, session)
     return this.decideFor(chat, text, false, this.resolve(subject), session)
   }
 
   private async decideFor(
-    chat: ImChatKey, draft: string, markdown: boolean, chatConfig: ResolvedChatConfig, session: string | undefined,
+    chat: ImChatKey | '', draft: string, markdown: boolean, chatConfig: ResolvedChatConfig, session: string | undefined,
   ): Promise<PolishOutcome> {
-    const { transcript, botRecent } = await this.contextOf(chat)
+    const cfg = this.effectiveConfig()
+    const { transcript, botRecent } = chat === '' ? { transcript: '', botRecent: [] } : await this.contextOf(chat)
     const route = this.routeOf(session)
     const complete = this.deps.complete()
     return decide({
       draft, markdown, transcript, botRecent, style: chatConfig.style, note: chatConfig.note,
       route: complete === undefined ? undefined : route,
-    }, this.config, complete ?? (() => Promise.reject(new Error('no llm service'))), this.deps.rnd)
+    }, cfg, complete ?? (() => Promise.reject(new Error('no llm service'))), this.deps.rnd)
   }
 
   /** The recent chat as transcript lines, and the bot's own recent messages. */
   async contextOf(chat: ImChatKey): Promise<{ transcript: string; botRecent: string[] }> {
-    const { context, repeat } = this.config
+    const { context, repeat } = this.effectiveConfig()
     const history = this.deps.im.history
     const latest = history.latest(chat)
     const end = latest === undefined ? 0 : latest.seq + 1
@@ -211,7 +252,7 @@ export class PolishHost {
 
   /** The route of the rewrite: the configured one, else the sending session's own. */
   routeOf(session: string | undefined): { provider: string; model: string } | undefined {
-    const { provider, model } = this.config.model
+    const { provider, model } = this.effectiveConfig().model
     if (provider && model) return { provider, model }
     if (session === undefined) return undefined
     const record = this.deps.im.sessions.of(session as never)
@@ -233,14 +274,15 @@ export class PolishHost {
 
   /** The effective configuration of one send. */
   resolve(subject: RuleSubject): ResolvedChatConfig {
-    return resolveChat(this.config, subject, this.domain?.table('chats').get(subject.chat))
+    return resolveChat(this.effectiveConfig(), subject, this.domain?.table('chats').get(subject.chat))
   }
 
   private remember(chat: string, text: string): void {
-    const since = this.now() - this.config.repeat.windowMs
+    const cfg = this.effectiveConfig()
+    const since = this.now() - cfg.repeat.windowMs
     const list = (this.pending.get(chat) ?? []).filter(sent => sent.at >= since)
     list.push({ text, at: this.now() })
-    this.pending.set(chat, list.slice(-Math.max(1, this.config.context.botMessages)))
+    this.pending.set(chat, list.slice(-Math.max(1, cfg.context.botMessages)))
   }
 
   private serial<T>(chat: string, run: () => Promise<T>): Promise<T> {
@@ -369,30 +411,124 @@ export class PolishHost {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // per-chat switches
+  // global settings & per-chat overrides
 
-  /** The panel's per-chat switches. */
+  /** Saved global panel overrides, if any. */
+  savedSettings(): PolishSettingsOverride | undefined {
+    return this.domain?.table('settings').get('current')
+  }
+
+  /** Deployment config seed merged with saved panel overrides. */
+  effectiveConfig(): PolishConfig {
+    return mergePolishConfig(this.config, this.savedSettings())
+  }
+
+  /** Snapshot of polish settings for the panel UI. */
+  settingsView(): PolishSettingsView {
+    return {
+      effective: this.effectiveConfig(),
+      seed: this.config,
+      saved: this.savedSettings() ?? null,
+      builtin: {
+        main: DEFAULT_MAIN_STYLE,
+        subs: [...DEFAULT_SUB_STYLES],
+        systemPrompt: DEFAULT_POLISH_SYSTEM_TEMPLATE,
+        userPrompt: DEFAULT_POLISH_USER_TEMPLATE,
+      },
+    }
+  }
+
+  /** Save panel overrides durably (`reset: true` returns every field to the deployment config seed). */
+  async saveSettings(patch: PolishSettingsPatch): Promise<PolishSettingsView> {
+    const table = this.domain?.table('settings')
+    if (table === undefined) throw new Error('The polish store is not open.')
+    if (patch.reset === true) {
+      await table.delete('current')
+      return this.settingsView()
+    }
+    const current: Partial<PolishSettingsOverride> = { ...table.get('current') }
+    const keys = ['enabled', 'style', 'note', 'systemPrompt', 'userPrompt', 'model', 'limits', 'repeat', 'context', 'skipMarker'] as const
+    for (const key of keys) {
+      if (!(key in patch)) continue
+      const value = patch[key]
+      if (value === null || value === undefined) {
+        delete current[key]
+      } else if (key === 'style' || key === 'model' || key === 'limits' || key === 'repeat' || key === 'context') {
+        const prev = (current[key] as Record<string, unknown> | undefined) ?? {}
+        ;(current as Record<string, unknown>)[key] = { ...prev, ...(value as Record<string, unknown>) }
+      } else {
+        ;(current as Record<string, unknown>)[key] = value
+      }
+    }
+    delete current.updatedAt
+    if (Object.keys(current).length === 0) {
+      await table.delete('current')
+    } else {
+      await table.put('current', { ...current, updatedAt: this.now() })
+    }
+    return this.settingsView()
+  }
+
+  /** The panel's per-chat overrides. */
   overrides(): ChatOverride[] {
     const table = this.domain?.table('chats')
     return table === undefined ? [] : [...table.entries()].map(([, value]) => value)
   }
 
   /**
-   * Switch the polish on or off for one chat, or clear the switch (`enabled: undefined`).
+   * Set or clear one chat's override. Accepts a bare boolean (`undefined` clears the switch while preserving style/note
+   * if none set) or a patch object `{ enabled?, style?, note?, clear? }`.
    * @param chat - the chat key.
-   * @param enabled - the switch; undefined returns the chat to the configuration.
-   * @returns the stored switch, or undefined when it was cleared.
+   * @param value - boolean switch, patch object, or undefined to clear.
+   * @returns the stored override, or undefined when it was cleared.
    */
-  async setChat(chat: string, enabled: boolean | undefined): Promise<ChatOverride | undefined> {
+  async setChat(chat: string, value: boolean | ChatOverridePatch | undefined): Promise<ChatOverride | undefined> {
     const table = this.domain?.table('chats')
     if (table === undefined) throw new Error('The polish store is not open.')
-    if (enabled === undefined) {
+    if (value === undefined || (typeof value === 'object' && value.clear === true)) {
       await table.delete(chat)
       return undefined
     }
-    const value: ChatOverride = { chat, enabled, updatedAt: this.now() }
-    await table.put(chat, value)
-    return value
+    const prev = table.get(chat)
+    const next: ChatOverride = {
+      chat,
+      ...prev?.enabled === undefined ? {} : { enabled: prev.enabled },
+      ...prev?.style === undefined ? {} : { style: prev.style },
+      ...prev?.note === undefined ? {} : { note: prev.note },
+      updatedAt: this.now(),
+    }
+    if (typeof value === 'boolean') {
+      next.enabled = value
+    } else {
+      if ('enabled' in value) {
+        if (value.enabled === null || value.enabled === undefined) delete next.enabled
+        else next.enabled = value.enabled
+      }
+      if ('note' in value) {
+        const trimmed = value.note?.trim() ?? ''
+        if (trimmed === '') delete next.note
+        else next.note = trimmed
+      }
+      if ('style' in value) {
+        if (value.style === null || value.style === undefined) {
+          delete next.style
+        } else {
+          const style: Partial<StyleConfig> = {}
+          if (typeof value.style.main === 'string' && value.style.main.trim() !== '') style.main = value.style.main
+          if (Array.isArray(value.style.subs) && value.style.subs.length > 0) style.subs = value.style.subs.map(s => String(s))
+          if (typeof value.style.pickMin === 'number' && Number.isFinite(value.style.pickMin)) style.pickMin = Math.max(0, Math.floor(value.style.pickMin))
+          if (typeof value.style.pickMax === 'number' && Number.isFinite(value.style.pickMax)) style.pickMax = Math.max(0, Math.floor(value.style.pickMax))
+          if (Object.keys(style).length === 0) delete next.style
+          else next.style = style
+        }
+      }
+    }
+    if (next.enabled === undefined && next.style === undefined && next.note === undefined) {
+      await table.delete(chat)
+      return undefined
+    }
+    await table.put(chat, next)
+    return next
   }
 }
 

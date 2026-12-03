@@ -25,25 +25,36 @@ import type { ImChatKey, ImOutgoing } from '@deepseek-ai/dsh-im'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import { Config, type PolishConfig } from './config.ts'
-import type { ChatOverride, PolishRecord } from './domain.ts'
-import { PolishHost, type PolishRecordFilter, type PolishStats } from './host.ts'
+import type { ChatOverride, PolishRecord, PolishSettingsOverride } from './domain.ts'
+import {
+  PolishHost, type ChatOverridePatch, type PolishRecordFilter, type PolishSettingsPatch, type PolishSettingsView,
+  type PolishStats,
+} from './host.ts'
 import { complete, type Complete } from './llm.ts'
 import { applyPanel } from './panel.ts'
 import type { PolishOutcome } from './polisher.ts'
 
 export {
-  Config, DEFAULT_MAIN_STYLE, DEFAULT_SUB_STYLES, resolveChat, ruleMatches,
-  type ContextConfig, type LimitsConfig, type ModelConfig, type PolishConfig, type PolishRule, type RepeatConfig,
-  type ResolvedChatConfig, type RuleSubject, type StyleConfig,
+  Config, DEFAULT_MAIN_STYLE, DEFAULT_SUB_STYLES, mergePolishConfig, resolveChat, ruleMatches,
+  type ContextConfig, type LimitsConfig, type ModelConfig, type PolishConfig, type PolishConfigOverride,
+  type PolishRule, type RepeatConfig, type ResolvedChatConfig, type RuleSubject, type StyleConfig,
 } from './config.ts'
 export { textContent, type TextContent } from './content.ts'
-export { imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord } from './domain.ts'
-export { PolishHost, type PolishHostDeps, type PolishRecordFilter, type PolishStats } from './host.ts'
+export {
+  imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord, type PolishSettingsOverride,
+} from './domain.ts'
+export {
+  PolishHost, type ChatOverridePatch, type PolishHostDeps, type PolishRecordFilter, type PolishSettingsPatch,
+  type PolishSettingsView, type PolishStats,
+} from './host.ts'
 export { complete, COMPLETION_TIMEOUT_CODE, type Complete, type CompletionRequest } from './llm.ts'
 export { tooLongMessage, usesMarkdown } from './markdown.ts'
 export { decide, repeatMessage, type PolishAttempt, type PolishInput, type PolishOutcome } from './polisher.ts'
 export { applyPanel, POLISH_TAB, polishTab, type PanelHost, type PanelTabDefinition } from './panel.ts'
-export { polishSystem, polishUser, type SystemPromptInput, type UserPromptInput } from './prompt.ts'
+export {
+  DEFAULT_POLISH_SYSTEM_TEMPLATE, DEFAULT_POLISH_USER_TEMPLATE, polishSystem, polishUser,
+  type SystemPromptInput, type UserPromptInput,
+} from './prompt.ts'
 export { diceSimilarity, mostSimilar, similarityKey, type SimilarMatch } from './similarity.ts'
 export { acceptStyled, checkStyled, pickSubStyles, readAnswer, type PolishAnswer } from './style.ts'
 
@@ -99,8 +110,14 @@ export class ImPolishService extends Service {
     applyPanel(this.home, this)
   }
 
-  /** The configuration in force. */
-  get config(): PolishConfig { return this.host.config }
+  /** The effective configuration in force (deployment config merged with panel overrides). */
+  get config(): PolishConfig { return this.host.effectiveConfig() }
+
+  /** Global polish settings snapshot for the panel UI. */
+  settingsView(): PolishSettingsView { return this.host.settingsView() }
+
+  /** Save global polish settings overrides from the panel (`reset: true` returns to deployment seed). */
+  saveSettings(patch: PolishSettingsPatch): Promise<PolishSettingsView> { return this.host.saveSettings(patch) }
 
   /**
    * Recorded decisions, newest first.
@@ -139,7 +156,9 @@ export class ImPolishService extends Service {
    * @param enabled - the switch.
    * @returns the stored switch.
    */
-  setChat(chat: string, enabled: boolean | undefined): Promise<ChatOverride | undefined> { return this.host.setChat(chat, enabled) }
+  setChat(chat: string, value: boolean | ChatOverridePatch | undefined): Promise<ChatOverride | undefined> {
+    return this.host.setChat(chat, value)
+  }
 
   /**
    * Whether the polish is on for one chat, with the style it would use.
@@ -155,7 +174,7 @@ export class ImPolishService extends Service {
    * @param session - optional session (its route and preset).
    * @returns the decision.
    */
-  preview(chat: ImChatKey, text: string, session?: string): Promise<PolishOutcome> { return this.host.preview(chat, text, session) }
+  preview(chat: ImChatKey | '', text: string, session?: string): Promise<PolishOutcome> { return this.host.preview(chat, text, session) }
 }
 
 export default ImPolishService

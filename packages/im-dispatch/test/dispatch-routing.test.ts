@@ -684,6 +684,9 @@ test('wakeMode and replyMode separate debounced ambient router wakes from proact
   await receive('感觉这个 SQL 慢查询有索引问题', quiet())
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(imWithSend.logs.get(routerId)!.length, countBeforeAmbient + 2)
+  const proactiveText = imWithSend.logs.get(routerId)!.at(-1)!.text
+  assert.match(proactiveText, /<ambient-notice>[\s\S]*默认保持沉默/)
+  assert.doesNotMatch(proactiveText, /简单闲聊/)
   assert.equal((await host.routerReply(main, { text: '可以 EXPLAIN 看看走没走联合索引' }, 'p1')).status, 'confirmed')
 
   // Switching to `wakeMode: 'auto'` keeps proactive cap intact (`maxAutoRepliesPerHour: 2`).
@@ -704,6 +707,128 @@ test('wakeMode and replyMode separate debounced ambient router wakes from proact
   assert.equal(imWithSend.logs.get(routerId)!.length, countBeforeSelf)
 
   await host.dispose()
+})
+
+test('maxAutoRepliesPerHour: 0 removes the hourly proactive cap and continuous ambient chatter hits the max-wait cap', async () => {
+  const base = boot({ ambientDebounceMs: 25, maxAutoRepliesPerHour: 0 })
+  const imWithSend = Object.assign(base.im, {
+    send: async (chat: string, content: unknown, options: Record<string, unknown> = {}) => {
+      base.im.sent.push({ chat, content, options })
+      return { status: 'confirmed' as const, message: base.im.store('[bot reply]', quiet({ chatKey: chat, sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true } })) }
+    },
+  })
+  const host = new DispatchHost({
+    im: imWithSend,
+    tasks: base.tasks,
+    storage: base.storage,
+    logger: base.logger,
+    config: base.config,
+  })
+  const receive = async (text: string, patch?: Parameters<typeof imWithSend.store>[1]) => {
+    const message = imWithSend.store(text, patch)
+    const outcome = await host.handle({
+      message,
+      deliver: (target, options) => imWithSend.sessions.deliver(target, {
+        ...options,
+        id: options.id ?? message.key,
+        content: options.content ?? [message],
+        trigger: options.trigger ?? message,
+      }),
+    }, () => Promise.resolve({ kind: 'ignored' }))
+    return { message, outcome }
+  }
+
+  await receive('hello')
+  const routerId = imWithSend.sessions.get(`${DISPATCHER_CHAT_PREFIX}${CHAT_KEY}`)!.sessionId
+  const main = base.agent(routerId)
+  await host.configureChat(main, { wakeMode: 'auto', replyMode: 'proactive' })
+  const before = imWithSend.logs.get(routerId)!.length
+
+  // Send messages every 10ms (< 25ms debounce) for 80ms; max-wait (2 * 25ms = 50ms) must prevent starvation.
+  for (let i = 0; i < 6; i++) {
+    await receive(`burst ${i}`, quiet())
+    await new Promise(resolve => setTimeout(resolve, 12))
+  }
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const logs = imWithSend.logs.get(routerId)!
+  assert.ok(logs.length > before, 'expected max-wait cap to wake router during continuous chatter')
+  const latestNotice = logs.at(-1)!.text
+  assert.doesNotMatch(latestNotice, /上限 0 次\/小时/)
+
+  // Unlimited proactive replies: multiple calls succeed without hourly rejection.
+  for (let i = 1; i <= 4; i++) {
+    const res = await host.routerReply(main, { text: `主动回复 ${i}` }, `u-${i}`)
+    assert.equal(res.status, 'confirmed')
+  }
+
+  await host.dispose()
+})
+
+test('direct/private chat tasks never leak to groups, and isolateChats: true isolates groups from each other', async () => {
+  // 1. Default (`isolateChats: false`): DM tasks MUST still never leak into a group router.
+  const dmKey = `${BOT}|user:owner-1`
+  const base = boot({ isolateChats: false })
+  await base.receive('@bot 群里先聊一句')
+  const groupRouter = base.agent(base.router(CHAT_KEY).sessionId)
+
+  await base.receive('帮我看个私聊作业链接', {
+    chatKey: dmKey,
+    chat: { key: dmKey, bot: BOT, ref: { id: 'user:owner-1', type: 'direct' }, source: 'qq' },
+    addressed: true,
+  })
+  const dmRouter = base.agent(base.router(dmKey).sessionId)
+  const dmTask = await base.host.startTask(dmRouter, { title: '私聊作业提交表单' }, 'dm-task-1')
+  await base.tasks.describe(dmTask.session, { description: '私人实验报告与学号信息', wantedTopics: ['实验报告'], topicScope: 'all' })
+  const dmWorker = base.worker(dmTask.id)
+  const dmRule = await base.host.addRule(dmWorker, { match: 'true', mode: 'copy', note: 'dm rule' })
+
+  // Group router wake must NOT receive <tasks-delta> or <tasks-snapshot> for the DM task.
+  await base.receive('@bot 群里再问一句')
+  const groupWake = base.im.logs.get(groupRouter.session.id)!.at(-1)!.text
+  assert.doesNotMatch(groupWake, /私聊作业提交表单|私人实验报告/)
+
+  // Group router tools must NOT see or touch the DM task, its rules, or DM history.
+  assert.equal((await base.host.listTasks(groupRouter)).some(t => t.id === dmTask.id), false)
+  assert.equal((await base.host.listRules(groupRouter)).some(r => r.id === dmRule.id), false)
+  await assert.rejects(
+    base.host.steerTask(groupRouter, dmTask.id, '跨群偷看', undefined, 's-block'),
+    { name: 'ImError', code: 'access' },
+  )
+  await assert.rejects(
+    base.host.removeRule(groupRouter, dmRule.id),
+    { name: 'ImError', code: 'access' },
+  )
+  await assert.rejects(
+    base.host.search(groupRouter, { match: 'true', chat: dmKey, pages: 1 }, new AbortController().signal),
+    { name: 'ImError', code: 'access' },
+  )
+
+  // DM router itself STILL sees its own task.
+  assert.equal((await base.host.listTasks(dmRouter)).some(t => t.id === dmTask.id), true)
+  await base.host.dispose()
+
+  // 2. Strict isolation (`isolateChats: true`): Group B tasks NEVER leak into Group A.
+  const strict = boot({ isolateChats: true })
+  await strict.receive('@bot A 群打个招呼')
+  const routerA = strict.agent(strict.router(CHAT_KEY).sessionId)
+  await strict.receive('@bot B 群起一个任务', { chatKey: OTHER_KEY })
+  const routerB = strict.agent(strict.router(OTHER_KEY).sessionId)
+  const taskB = await strict.host.startTask(routerB, { title: 'B 群内部任务' }, 'b-task-1')
+  await strict.tasks.describe(taskB.session, { description: 'B 群私密信息', wantedTopics: ['机密'], topicScope: 'all' })
+
+  await strict.receive('@bot A 群再次唤醒')
+  const wakeA = strict.im.logs.get(routerA.session.id)!.at(-1)!.text
+  assert.doesNotMatch(wakeA, /B 群内部任务|B 群私密信息/)
+  assert.equal((await strict.host.listTasks(routerA)).some(t => t.id === taskB.id), false)
+  await assert.rejects(
+    strict.host.steerTask(routerA, taskB.id, '跨群干预', undefined, 'sb-block'),
+    { name: 'ImError', code: 'access' },
+  )
+  await assert.rejects(
+    strict.host.search(routerA, { match: 'true', chat: OTHER_KEY, pages: 1 }, new AbortController().signal),
+    { name: 'ImError', code: 'access' },
+  )
+  await strict.host.dispose()
 })
 
 test('a thread follow-up the bot was not addressed in reaches the worker marked as overheard', async () => {

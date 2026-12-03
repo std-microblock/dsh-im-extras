@@ -13,12 +13,17 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
-import type { StickerChatOverride, StickerOrigin, StickerRecord } from './domain.ts'
+import type { StickerChatOverride, StickerOrigin, StickerRecord, StickerSettingsOverride } from './domain.ts'
 import { imStickersDomain, type ImStickersDomain } from './domain.ts'
-import type { StickersConfig, StickerType } from './config.ts'
+import {
+  DEFAULT_STICKER_TYPES, mergeStickersConfig,
+  type StickersConfig, type StickersConfigOverride, type StickerType,
+} from './config.ts'
 import { extensionOf, headerSize, isAnimated, sniffMime, type EncodedImage, type ImageTools } from './image.ts'
 import { filterStickers, pickSticker, type PickOptions, type StickerFilter } from './pick.ts'
-import { parseClassification } from './prompt.ts'
+import {
+  DEFAULT_CLASSIFY_SYSTEM_TEMPLATE, DEFAULT_STICKER_PROMPT_TEMPLATE, parseClassification,
+} from './prompt.ts'
 
 /** Progress of one background job. */
 export interface StickerJob {
@@ -76,6 +81,23 @@ export interface StickerStats {
   byTag: Record<string, number>
 }
 
+/** Patch for updating global sticker settings from the panel. */
+export type StickerSettingsPatch = {
+  [K in keyof StickersConfigOverride]?: StickersConfigOverride[K] | null
+} & { reset?: boolean }
+
+/** Snapshot of sticker settings returned to the panel UI. */
+export interface StickerSettingsView {
+  effective: StickersConfig
+  seed: StickersConfig
+  saved: StickerSettingsOverride | null
+  builtin: {
+    types: StickerType[]
+    stickerPrompt: string
+    classifyPrompt: string
+  }
+}
+
 /** One new file for the library. */
 export interface StickerInput {
   data: Uint8Array
@@ -116,10 +138,61 @@ export class StickerLibrary {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // reads
+  // reads & settings
 
-  /** The configured categories. */
-  types(): StickerType[] { return this.config.types }
+  /** Saved global panel overrides, if any. */
+  savedSettings(): StickerSettingsOverride | undefined {
+    return this.domain?.table('settings').get('current')
+  }
+
+  /** Effective configuration (deployment seed merged with saved panel overrides). */
+  effectiveConfig(): StickersConfig {
+    return mergeStickersConfig(this.config, this.savedSettings())
+  }
+
+  /** Settings snapshot for the panel UI. */
+  settingsView(): StickerSettingsView {
+    return {
+      effective: this.effectiveConfig(),
+      seed: this.config,
+      saved: this.savedSettings() ?? null,
+      builtin: {
+        types: DEFAULT_STICKER_TYPES.map(t => ({ ...t })),
+        stickerPrompt: DEFAULT_STICKER_PROMPT_TEMPLATE,
+        classifyPrompt: DEFAULT_CLASSIFY_SYSTEM_TEMPLATE,
+      },
+    }
+  }
+
+  /** Save global sticker settings overrides (`reset: true` clears back to deployment seed). */
+  async saveSettings(patch: StickerSettingsPatch): Promise<StickerSettingsView> {
+    const table = this.domainOf().table('settings')
+    if (patch.reset === true) {
+      await table.delete('current')
+      return this.settingsView()
+    }
+    const current: Partial<StickerSettingsOverride> = { ...table.get('current') }
+    const keys = ['types', 'minWeight', 'auto', 'classify', 'prompt', 'stickerPrompt', 'classifyPrompt'] as const
+    for (const key of keys) {
+      if (!(key in patch)) continue
+      const value = patch[key]
+      if (value === null || value === undefined) {
+        delete current[key]
+      } else if (key === 'auto' || key === 'classify') {
+        const prev = (current[key] as Record<string, unknown> | undefined) ?? {}
+        ;(current as Record<string, unknown>)[key] = { ...prev, ...(value as Record<string, unknown>) }
+      } else {
+        ;(current as Record<string, unknown>)[key] = value
+      }
+    }
+    delete current.updatedAt
+    if (Object.keys(current).length === 0) await table.delete('current')
+    else await table.put('current', { ...current, updatedAt: this.now() })
+    return this.settingsView()
+  }
+
+  /** The effective categories. */
+  types(): StickerType[] { return this.effectiveConfig().types }
 
   /** Every sticker, unordered. */
   all(): StickerRecord[] {
@@ -199,7 +272,7 @@ export class StickerLibrary {
    * @returns the sticker, or undefined when none qualifies.
    */
   pick(options: PickOptions = {}, rnd: () => number = Math.random): StickerRecord | undefined {
-    return pickSticker(this.all(), { minWeight: this.config.minWeight, ...options }, this.types(), this.now(), rnd)
+    return pickSticker(this.all(), { minWeight: this.effectiveConfig().minWeight, ...options }, this.types(), this.now(), rnd)
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -258,7 +331,7 @@ export class StickerLibrary {
     }
     await domain.table('stickers').put(String(row.id), row)
     this.deps.emit?.({ type: 'sticker', id: row.id })
-    if (this.config.classify.enabled && this.deps.classifier() !== undefined) this.background(this.classify(row.id))
+    if (this.effectiveConfig().classify.enabled && this.deps.classifier() !== undefined) this.background(this.classify(row.id))
     return { row, created: true }
   }
 
@@ -417,7 +490,7 @@ export class StickerLibrary {
 
   private async runJob(job: StickerJob, ids: number[], force: boolean): Promise<void> {
     let index = 0
-    const workers = Array.from({ length: Math.max(1, Math.min(this.config.classify.concurrency, ids.length)) }, async () => {
+    const workers = Array.from({ length: Math.max(1, Math.min(this.effectiveConfig().classify.concurrency, ids.length)) }, async () => {
       for (;;) {
         if (job.cancelled) return
         const id = ids[index++]

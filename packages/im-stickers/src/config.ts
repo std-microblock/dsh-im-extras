@@ -74,6 +74,10 @@ export interface StickersConfig {
   tools: string[]
   /** Add the sticker section to hosted sessions' system prompts. */
   prompt: boolean
+  /** Optional custom template for the hosted sessions' `## 表情` prompt (`{{types}}`, `{{count}}`); empty = built-in. */
+  stickerPrompt?: string
+  /** Optional custom template for the vision classifier's system prompt (`{{types}}`); empty = built-in. */
+  classifyPrompt?: string
 }
 
 /** A neutral default category list. */
@@ -133,7 +137,68 @@ export const Config: z<StickersConfig> = z.object({
   maxBytes: z.natural().min(1).default(8 * 1024 * 1024),
   tools: z.array(z.string()).default(['send_sticker', 'sticker_search', 'sticker_collect']),
   prompt: z.boolean().default(true),
+  stickerPrompt: z.string().role('textarea').default(''),
+  classifyPrompt: z.string().role('textarea').default(''),
 }) as unknown as z<StickersConfig>
+
+/** Panel-level global override shape merged onto the deployment config seed. */
+export interface StickersConfigOverride {
+  types?: StickerType[]
+  minWeight?: number
+  auto?: Partial<AutoConfig>
+  classify?: Partial<ClassifyConfig>
+  prompt?: boolean
+  stickerPrompt?: string
+  classifyPrompt?: string
+}
+
+function clampNum(value: unknown, fallback: number, min: number, max?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const lo = Math.max(min, value)
+  return max === undefined ? lo : Math.min(max, lo)
+}
+
+function optStr(saved: string | undefined, base: string | undefined): string | undefined {
+  if (saved === undefined) return base
+  const trimmed = saved.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+/** Merge durable panel overrides onto the deployment config seed. */
+export function mergeStickersConfig(base: StickersConfig, saved: StickersConfigOverride | undefined): StickersConfig {
+  if (saved === undefined) return base
+  const types = Array.isArray(saved.types)
+    ? saved.types
+      .map(t => ({ id: String(t.id ?? '').trim(), name: String(t.name ?? '').trim(), desc: String(t.desc ?? '').trim() }))
+      .filter(t => t.id !== '' && t.name !== '')
+    : base.types.map(t => ({ ...t }))
+  const provider = optStr(saved.classify?.provider, base.classify.provider)
+  const model = optStr(saved.classify?.model, base.classify.model)
+  const reasoningEffort = optStr(saved.classify?.reasoningEffort, base.classify.reasoningEffort)
+  return {
+    ...base,
+    types,
+    minWeight: Math.floor(clampNum(saved.minWeight, base.minWeight, 0, 100)),
+    auto: {
+      enabled: typeof saved.auto?.enabled === 'boolean' ? saved.auto.enabled : base.auto.enabled,
+      percent: clampNum(saved.auto?.percent, base.auto.percent, 0, 100),
+      gapMs: Math.floor(clampNum(saved.auto?.gapMs, base.auto.gapMs, 1000)),
+      tag: typeof saved.auto?.tag === 'string' ? saved.auto.tag.trim() : base.auto.tag,
+    },
+    classify: {
+      enabled: typeof saved.classify?.enabled === 'boolean' ? saved.classify.enabled : base.classify.enabled,
+      ...provider === undefined ? {} : { provider },
+      ...model === undefined ? {} : { model },
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+      maxTokens: Math.floor(clampNum(saved.classify?.maxTokens, base.classify.maxTokens, 1)),
+      timeoutMs: Math.floor(clampNum(saved.classify?.timeoutMs, base.classify.timeoutMs, 1000)),
+      concurrency: Math.floor(clampNum(saved.classify?.concurrency, base.classify.concurrency, 1, 8)),
+    },
+    prompt: typeof saved.prompt === 'boolean' ? saved.prompt : base.prompt,
+    stickerPrompt: typeof saved.stickerPrompt === 'string' ? saved.stickerPrompt : (base.stickerPrompt ?? ''),
+    classifyPrompt: typeof saved.classifyPrompt === 'string' ? saved.classifyPrompt : (base.classifyPrompt ?? ''),
+  }
+}
 
 /** What a rule is matched against. */
 export interface StickerSubject {

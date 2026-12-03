@@ -29,7 +29,8 @@ import type { StickerChatOverride, StickerRecord } from './domain.ts'
 import { StickerHost, type ResourceFetch, type StickerSendOptions } from './host.ts'
 import { ImageTools, type EncodedImage } from './image.ts'
 import {
-  StickerLibrary, type Classifier, type LibraryEvent, type StickerJob, type StickerPatch, type StickerStats,
+  StickerLibrary, type Classifier, type LibraryEvent, type StickerJob, type StickerPatch,
+  type StickerSettingsPatch, type StickerSettingsView, type StickerStats,
 } from './library.ts'
 import { complete } from './llm.ts'
 import type { PickOptions, StickerFilter } from './pick.ts'
@@ -38,11 +39,15 @@ import { applyPanel } from './panel.ts'
 import { applyPrompt, applyTools } from './tools.ts'
 
 export {
-  autoFor, Config, DEFAULT_RULES, DEFAULT_STICKER_TYPES,
-  type AutoConfig, type ClassifyConfig, type StickerRule, type StickersConfig, type StickerSubject, type StickerType,
+  autoFor, Config, DEFAULT_RULES, DEFAULT_STICKER_TYPES, mergeStickersConfig,
+  type AutoConfig, type ClassifyConfig, type StickerRule, type StickersConfig, type StickersConfigOverride,
+  type StickerSubject, type StickerType,
 } from './config.ts'
 export { admitSource, isPublicAddress, mediaElements, parseMediaId, type HostResolver, type MediaElement } from './collect.ts'
-export { imStickersDomain, type ImStickersDomain, type StickerChatOverride, type StickerOrigin, type StickerRecord } from './domain.ts'
+export {
+  imStickersDomain, type ImStickersDomain, type StickerChatOverride, type StickerOrigin, type StickerRecord,
+  type StickerSettingsOverride,
+} from './domain.ts'
 export { StickerHost, STICKER_ALT_PREFIX, type ResourceFetch, type StickerHostDeps, type StickerSendOptions } from './host.ts'
 export {
   extensionOf, headerSize, ImageTools, isAnimated, MODEL_IMAGE_TYPES, run, sampleIndices, sniffMime,
@@ -50,7 +55,7 @@ export {
 } from './image.ts'
 export {
   StickerLibrary, type Classifier, type LibraryDeps, type LibraryEvent, type StickerInput, type StickerJob,
-  type StickerPatch, type StickerStats,
+  type StickerPatch, type StickerSettingsPatch, type StickerSettingsView, type StickerStats,
 } from './library.ts'
 export { complete, type Complete, type CompletionRequest } from './llm.ts'
 export {
@@ -58,7 +63,8 @@ export {
   type PickOptions, type StickerFilter,
 } from './pick.ts'
 export {
-  classifySystem, classifyUser, parseClassification, parseJsonLoose, PROMPT_ORDER, PROMPT_SECTION, stickerPrompt,
+  classifySystem, classifyUser, DEFAULT_CLASSIFY_SYSTEM_TEMPLATE, DEFAULT_STICKER_PROMPT_TEMPLATE,
+  parseClassification, parseJsonLoose, PROMPT_ORDER, PROMPT_SECTION, stickerPrompt,
 } from './prompt.ts'
 export { applyPanel, STICKERS_TAB, stickersTab, type PanelHost, type PanelTabDefinition, type StickerTabService } from './panel.ts'
 export { MessageSegments, segmentWantsSticker, type MessageSegment, type SegmentTimers } from './segments.ts'
@@ -142,9 +148,7 @@ export class ImStickersService extends Service {
     ctx.on('im/stored', (message: ImMessage) => { this.host.stored(message) })
     const tools = this.config.tools
     ctx.inject(['tools'], (scoped) => { applyTools(scoped, ctx.im, this.library, this.host, tools) })
-    if (this.config.prompt) {
-      ctx.inject(['systemPrompt'], (scoped) => { applyPrompt(scoped, ctx.im, this.library, tools) })
-    }
+    ctx.inject(['systemPrompt'], (scoped) => { applyPrompt(scoped, ctx.im, this.library, tools) })
     // The operator panel is optional: its tab appears when `dsh-im-panel` is mounted.
     applyPanel(ctx, this)
     ctx.logger.info('IM stickers: %d in %s', this.library.all().length, this.dir)
@@ -152,7 +156,8 @@ export class ImStickersService extends Service {
 
   /** The vision classifier, when a route is configured and the model and attachment services are mounted. */
   private classifier(): Classifier | undefined {
-    const { provider, model, reasoningEffort, maxTokens, timeoutMs } = this.config.classify
+    const effective = this.library.effectiveConfig()
+    const { provider, model, reasoningEffort, maxTokens, timeoutMs } = effective.classify
     const ctx = this.home
     if (!provider || !model || ctx.get('llm') === undefined) return undefined
     const attachments = ctx.get('attachments') as ImageSaver | undefined
@@ -165,7 +170,8 @@ export class ImStickersService extends Service {
       }
       if (blocks.length === 1) throw new Error('the attachment store accepted none of the pictures')
       return complete(ctx, {
-        provider, model, system: classifySystem(types), user: blocks, temperature: 0.2, maxTokens, timeoutMs,
+        provider, model, system: classifySystem(types, this.library.effectiveConfig().classifyPrompt), user: blocks,
+        temperature: 0.2, maxTokens, timeoutMs,
         ...reasoningEffort === undefined ? {} : { reasoningEffort },
         ...signal === undefined ? {} : { signal },
       })
@@ -269,6 +275,12 @@ export class ImStickersService extends Service {
 
   /** The automatic-sticker settings in force for one chat. */
   autoOf(chat: string): AutoConfig { return this.host.autoOf(chat) }
+
+  /** Snapshot of global sticker settings (effective, deployment seed, saved overrides, built-in templates). */
+  settingsView(): StickerSettingsView { return this.library.settingsView() }
+
+  /** Save global sticker settings overrides (`reset: true` restores deployment defaults). */
+  saveSettings(patch: StickerSettingsPatch): Promise<StickerSettingsView> { return this.library.saveSettings(patch) }
 }
 
 export default ImStickersService
