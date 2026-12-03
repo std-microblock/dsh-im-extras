@@ -27,7 +27,7 @@
   },
   "author": "MicroBlock",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ../im-panel/scripts/build-client.mjs .",
     "build:client": "node ../im-panel/scripts/build-client.mjs .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
     "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ../../scripts/test-resolve.mjs --test --test-timeout=60000 \"test/**/*.test.ts\""

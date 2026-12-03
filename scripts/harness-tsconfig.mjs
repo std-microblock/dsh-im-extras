@@ -59,13 +59,13 @@ const HARNESS_PEERS = {
   'react/jsx-runtime': 'node_modules/@types/react/jsx-runtime.d.ts',
   '@deepseek-ai/dsh-client-locale/client': 'packages/client/locale/lib/types/client/index.d.ts',
   '@deepseek-ai/dsh-client-shortcuts/client': 'packages/client/shortcuts/lib/types/client/index.d.ts',
-  '@deepseek-ai/dsh-client-store': ['packages/client/store/lib/types/index.d.ts', 'packages/client/store/lib/types/client/index.d.ts'],
-  '@deepseek-ai/dsh-client-ui-dockkit': ['packages/client/ui-dockkit/lib/types/client/index.d.ts', 'packages/client/ui-dockkit/lib/types/index.d.ts'],
+  '@deepseek-ai/dsh-client-store': 'packages/client/store/lib/types/index.d.ts',
+  '@deepseek-ai/dsh-client-ui-dockkit': 'packages/client/ui-dockkit/lib/types/client/index.d.ts',
   '@deepseek-ai/dsh-client-ui-layout/client': 'packages/client/ui-layout/lib/types/client/index.d.ts',
-  '@deepseek-ai/dsh-client-ui-primitives': ['packages/client/ui-primitives/lib/types/client/index.d.ts', 'packages/client/ui-primitives/lib/types/index.d.ts'],
+  '@deepseek-ai/dsh-client-ui-primitives': 'packages/client/ui-primitives/lib/types/client/index.d.ts',
   '@deepseek-ai/dsh-client-ui-session/client': 'packages/client/ui-session/lib/types/client/index.d.ts',
   '@deepseek-ai/dsh-client-ui-sidebar-right/client': 'packages/client/ui-sidebar-right/lib/types/client/index.d.ts',
-  '@deepseek-ai/dsh-client-ui-slots': ['packages/client/ui-slots/lib/types/client/index.d.ts', 'packages/client/ui-slots/lib/types/index.d.ts'],
+  '@deepseek-ai/dsh-client-ui-slots': 'packages/client/ui-slots/lib/types/client/index.d.ts',
 }
 
 /**
@@ -99,10 +99,9 @@ const root = harnessRoot()
 const paths = {}
 const missingInHarness = []
 for (const [specifier, entry] of Object.entries(HARNESS_PEERS)) {
-  const candidates = Array.isArray(entry) ? entry : [entry]
-  const absolute = candidates.map((c) => resolve(root, c)).find((p) => existsSync(p))
-  if (!absolute) {
-    missingInHarness.push(`${specifier} → ${candidates.join(' | ')}`)
+  const absolute = resolve(root, entry)
+  if (!existsSync(absolute)) {
+    missingInHarness.push(`${specifier} → ${entry}`)
     continue
   }
   paths[specifier] = [toConfigPath(absolute)]
