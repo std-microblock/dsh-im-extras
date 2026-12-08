@@ -25,6 +25,18 @@ class FakeSessionInfra {
   readonly openedAgents: string[] = []
   readonly renameCalls: Array<{ id: string; title: string }> = []
   readonly disposedObservations: string[] = []
+  /** Mirrors the harness service's UTF-8 title budget for these tests. */
+  readonly titleMaxBytes = 80
+  readonly normalizeTitle = (title: string): string => {
+    const collapsed = title.replace(/\s+/gu, ' ').trim()
+    if (Buffer.byteLength(collapsed, 'utf8') <= this.titleMaxBytes) return collapsed
+    let output = ''
+    for (const character of collapsed) {
+      if (Buffer.byteLength(output + character, 'utf8') > this.titleMaxBytes) break
+      output += character
+    }
+    return output.trimEnd()
+  }
   inSynchronousAnnouncement = false
 
   readonly store: SessionStoreLike = {
@@ -47,6 +59,7 @@ class FakeSessionInfra {
       }
       return undefined
     },
+    normalizeTitle: title => this.normalizeTitle(title),
     rename: (session, title) => {
       if (this.inSynchronousAnnouncement) {
         throw new Error(`session "${session.id}" is read-only during session/created announcement`)
@@ -54,8 +67,9 @@ class FakeSessionInfra {
       if (this.live.get(session.id) !== session) {
         throw new Error(`session "${session.id}" is not live in this store`)
       }
-      this.renameCalls.push({ id: session.id, title })
-      const snapshot: SessionTitleSnapshotLike = { title, source: { kind: 'user' } }
+      const normalized = this.normalizeTitle(title)
+      this.renameCalls.push({ id: session.id, title: normalized })
+      const snapshot: SessionTitleSnapshotLike = { title: normalized, source: { kind: 'user' } }
       const events = this.persisted.get(session.id) ?? []
       events.push({ type: 'session/title', data: snapshot })
       this.persisted.set(session.id, events)
@@ -331,6 +345,64 @@ test('SessionTitleSynchronizer.backfill titles persisted cold sessions without o
   assert.equal(infra.disposedObservations.length, 4)
 
   sync.dispose()
+  await host.dispose()
+})
+
+test('backfill is idempotent after the accepted title was truncated to the service byte budget', async () => {
+  const infra = new FakeSessionInfra()
+  const im = new FakeIm()
+  infra.attachAgentSupport(im)
+  const tasks = new FakeTasks(im)
+  const storage = new FakeStorage()
+  const logger = new FakeLogger()
+  const config = DispatchConfig.parse({
+    main: COMPOSITION,
+    worker: COMPOSITION,
+    chatNames: { oc_long: '测试群' },
+  })
+  const router = await im.sessions.ensure({
+    key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_long`,
+    owner: 'dispatch',
+    composition: COMPOSITION,
+    bindings: [{ chat: `${BOT}|oc_long`, writable: false, home: true }],
+  })
+  const task = await tasks.start({
+    owner: router.sessionId,
+    title: '超长任务标题需要被截断以保证会话标题保持简洁可读',
+    brief: 'brief',
+    placement: { bindings: [{ chat: `${BOT}|oc_long`, writable: true, home: true }] },
+  })
+  infra.persisted.set(router.sessionId, [])
+  infra.persisted.set(task.session, [])
+  const candidate = formatTaskSessionTitle(tasks.get(task.id)!, key => (key === `${BOT}|oc_long` ? { name: '测试群', type: 'group' } : undefined))
+  const accepted = infra.normalizeTitle(candidate)
+  assert.ok(Buffer.byteLength(candidate, 'utf8') > infra.titleMaxBytes)
+  assert.ok(Buffer.byteLength(accepted, 'utf8') <= infra.titleMaxBytes)
+
+  const host = new DispatchHost({ im, tasks, storage, logger, config })
+  const createSync = () => new SessionTitleSynchronizer({
+    host,
+    im,
+    sessions: () => infra.store,
+    sessionTitle: () => infra.titleService,
+    sessionQuery: () => infra.query,
+    logger,
+  })
+  const first = createSync()
+  await first.backfill()
+  assert.equal(infra.titleService.get({ id: task.session })?.title, accepted)
+  const openedAfterFirst = [...infra.openedAgents]
+  const renamesAfterFirst = [...infra.renameCalls]
+  assert.ok(openedAfterFirst.includes(task.session))
+  first.dispose()
+
+  // A restarted process starts with empty in-memory title caches; the normalized log title must already match.
+  const second = createSync()
+  await second.backfill()
+  assert.deepEqual(infra.openedAgents, openedAfterFirst)
+  assert.deepEqual(infra.renameCalls, renamesAfterFirst)
+
+  second.dispose()
   await host.dispose()
 })
 

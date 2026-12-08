@@ -161,13 +161,14 @@ export class SessionTitleSynchronizer {
 
   private async syncSessionNow(sessionId: string, recordOverride?: { key: string }): Promise<boolean> {
     if (this.disposed) return false
-    const desired = this.deps.host.desiredSessionTitle(sessionId, recordOverride)
-    if (desired === undefined) return false
+    const candidate = this.deps.host.desiredSessionTitle(sessionId, recordOverride)
+    if (candidate === undefined) return false
 
     const store = this.deps.sessions()
     const titles = this.deps.sessionTitle()
     const live = store?.get(sessionId)
     if (store === undefined || titles === undefined || live === undefined) return false
+    const desired = titles.normalizeTitle(candidate)
 
     try {
       const current = titles.get(live)?.title
@@ -235,15 +236,17 @@ export class SessionTitleSynchronizer {
   private async syncColdSessionIfPersisted(
     sessionId: string,
     recordOverride?: ImHostedRecord,
-    precomputedDesired?: string,
+    precomputedCandidate?: string,
   ): Promise<boolean> {
     if (this.disposed) return false
-    const desired = precomputedDesired ?? this.deps.host.desiredSessionTitle(sessionId, recordOverride)
-    if (desired === undefined) return false
+    const candidate = precomputedCandidate ?? this.deps.host.desiredSessionTitle(sessionId, recordOverride)
+    if (candidate === undefined) return false
 
     const query = this.deps.sessionQuery()
     const imSessions = this.deps.im.sessions
-    if (query === undefined || imSessions.agent === undefined) return false
+    const titles = this.deps.sessionTitle()
+    if (query === undefined || imSessions.agent === undefined || titles === undefined) return false
+    const desired = titles.normalizeTitle(candidate)
 
     let existingTitle: string | undefined
     let existsOnDisk = false
