@@ -83,6 +83,11 @@ export class SummaryRenderer implements ImOutputRenderer {
 
   /** The turn this renderer publishes for each session, newest last: what `no_output` and the stop control reach. */
   private readonly turns = new Map<SessionId, SummaryTurn>()
+  /**
+   * Turns silenced by `no_output`, kept across turn recreation for the same turn so a stale activity event cannot
+   * bring a silenced turn back as a visible card. Only the latest silenced turn per session is remembered.
+   */
+  private readonly silencedTurns = new Map<SessionId, number>()
 
   /**
    * The failure each session last reported to its chat, as the reader saw it. A session whose next turn fails the
@@ -110,10 +115,13 @@ export class SummaryRenderer implements ImOutputRenderer {
 
   begin(activity: ImActivity, io: ImOutputIO): ImTurnOutput {
     const sessionId = activity.session.sessionId
+    const silenced = this.silencedTurns.get(sessionId)
+    if (silenced !== undefined && activity.turn > silenced) this.silencedTurns.delete(sessionId)
+    const silent = this.silencedTurns.get(sessionId) === activity.turn
     const turn = new SummaryTurn(activity, io, this.config, () => {
       if (this.turns.get(sessionId) === turn) this.turns.delete(sessionId)
     }, this.failures, this.config.progress ? this.progress : undefined, this.logger, this.cards?.(), this.compose,
-    this.hasAuth, this.handles)
+    this.hasAuth, this.handles, silent)
     this.turns.set(sessionId, turn)
     return turn
   }
@@ -145,8 +153,12 @@ export class SummaryRenderer implements ImOutputRenderer {
    * @returns whether a message the turn already published was withdrawn; `false` when nothing was published or no
    *   turn of that session is running here.
    */
-  async silence(sessionId: SessionId): Promise<boolean> {
-    return await this.turns.get(sessionId)?.silence() ?? false
+  async silence(sessionId: SessionId, turn?: number): Promise<boolean> {
+    const active = this.turns.get(sessionId)
+    const target = turn ?? active?.turn
+    if (target !== undefined) this.silencedTurns.set(sessionId, target)
+    if (active === undefined || (turn !== undefined && active.turn !== turn)) return false
+    return await active.silence()
   }
 
   /**
@@ -155,7 +167,11 @@ export class SummaryRenderer implements ImOutputRenderer {
    * @returns whether an active silenced turn was re-enabled.
    */
   unsilence(sessionId: SessionId): boolean {
-    return this.turns.get(sessionId)?.unsilence() ?? false
+    const turn = this.turns.get(sessionId)
+    if (turn === undefined) return false
+    const reenabled = turn.unsilence()
+    if (reenabled && this.silencedTurns.get(sessionId) === turn.turn) this.silencedTurns.delete(sessionId)
+    return reenabled
   }
 
   /**
@@ -227,8 +243,10 @@ class SummaryTurn implements ImTurnOutput {
     private readonly compose?: MessageComposer,
     private readonly hasAuth?: () => boolean,
     private readonly handles?: StreamHandleStore,
+    silentInitially = false,
   ) {
     this.latest = activity
+    this.silent = silentInitially
     this.resumeHandle = this.handles?.get(activity.session.sessionId, io.chat)
     if (this.resumeHandle !== undefined) {
       this.published = true
@@ -238,6 +256,11 @@ class SummaryTurn implements ImTurnOutput {
     // `immediate` opens the turn's message here, so the chat watches the work from the first second and a turn that
     // produces nothing to show stays recallable; `first-tool` waits for the first tool call (see `showing`).
     this.publish(activity)
+  }
+
+  /** The turn number this output belongs to. */
+  get turn(): number {
+    return this.latest.turn
   }
 
   update(activity: ImActivity, _change: ImActivityChange): void {

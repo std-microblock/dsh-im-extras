@@ -55,7 +55,9 @@ interface Node {
  * @param status - the settled state of the turn.
  * @returns the activity as `im/activity` reports one.
  */
-function activity(segments: ImSegment[] = [], status: ImActivity['status'] = 'running', error?: string): ImActivity {
+function activity(
+  segments: ImSegment[] = [], status: ImActivity['status'] = 'running', error?: string, turn = 1,
+): ImActivity {
   return {
     session: {
       sessionId: SESSION,
@@ -68,7 +70,7 @@ function activity(segments: ImSegment[] = [], status: ImActivity['status'] = 'ru
       createdAt: 0,
       lastActiveAt: 0,
     },
-    turn: 1,
+    turn,
     status,
     segments,
     ...error === undefined ? {} : { error },
@@ -270,6 +272,24 @@ test('silencing a turn that already published withdraws its message and posts no
   await output.end(activity([text('只更新卡片')], 'done'))
   assert.equal(streams[0]!.closedWith, undefined)
   assert.deepEqual(sent, [])
+})
+
+test('a silenced turn stays silent when the same turn is recreated, and a newer turn publishes normally', async () => {
+  const { renderer, output, io, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' } })
+  assert.equal(await renderer.silence(SESSION, 1), false)
+  await output.end(activity([], 'done'))
+  // A stale old-turn event can close and recreate the current turn; the recreated turn must keep the silence.
+  const recreated = renderer.begin(activity([], 'running', undefined, 1), io)
+  recreated.update(activity([tool('bash')], 'running', undefined, 1), 'tool')
+  await settled()
+  await recreated.end(activity([tool('bash'), text('只更新卡片')], 'done', undefined, 1))
+  assert.deepEqual(streams, [])
+  assert.deepEqual(sent, [])
+
+  const next = renderer.begin(activity([], 'running', undefined, 2), io)
+  next.update(activity([tool('bash')], 'running', undefined, 2), 'tool')
+  await settled()
+  assert.equal(streams.length, 1)
 })
 
 test('a streamed turn collapses its process card to the link and sends the answer as a new message', async () => {

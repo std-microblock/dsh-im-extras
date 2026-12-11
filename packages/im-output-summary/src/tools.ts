@@ -110,11 +110,27 @@ export function applyNoOutputTool(ctx: Context, im: ImApi, renderer: SummaryRend
       const record = agent === undefined ? undefined : im.sessions.get(agent.session.id)
       // A subagent (or any session this host does not run) publishes no turn of its own: it is silent already.
       if (record === undefined) return { status: 'silent' as const, withdrawn: false, note: SILENT_NOTE }
+      const turn = agent === undefined ? undefined : currentTurn(agent.session)
       return {
         status: 'silent' as const,
-        withdrawn: await renderer.silence(record.sessionId),
+        withdrawn: await renderer.silence(record.sessionId, turn),
         note: SILENT_NOTE,
       }
     },
   }))
+}
+
+/** Latest turn recorded in the session log, so the call names its own turn even if activity tracking lagged. */
+function currentTurn(
+  session: { snapshotEvents?: () => readonly { type: string; data: unknown }[] },
+): number | undefined {
+  if (typeof session.snapshotEvents !== 'function') return undefined
+  const events = session.snapshotEvents()
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event?.type !== 'turn/start') continue
+    const data = event.data as { turn?: unknown }
+    if (typeof data.turn === 'number') return data.turn
+  }
+  return undefined
 }
