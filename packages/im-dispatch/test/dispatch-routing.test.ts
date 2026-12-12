@@ -424,6 +424,8 @@ test('each side gets its own guidance, and an operator may replace either', asyn
   const { worker } = await watching(harness)
   const text = harness.host.prompt(worker)
   assert.match(text, /task_describe/)
+  assert.match(text, /最多做 2–3 次快速只读查看/)
+  assert.match(text, /必须再调用 `task_describe` 覆盖更新/)
   assert.match(text, /output=none/)
   await harness.im.sessions.ensure({ key: 'stranger', owner: 'nobody', composition: COMPOSITION, bindings: [] })
   assert.equal(harness.host.prompt(harness.agent('stranger')), '')

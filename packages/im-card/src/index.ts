@@ -19,7 +19,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { ImActivity, ImApi, ImChatKey, ImMessageKey } from '@deepseek-ai/dsh-im'
+import type { ImActivity, ImApi, ImChatKey, ImFenceContext, ImFenceSession, ImMessageKey } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -29,9 +29,9 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { bundleCard, CardSourceError, normalizePath, type CardFiles } from './bundle.ts'
 import { Config, type CardsConfig } from './config.ts'
 import { GUIDANCE, GUIDANCE_ORDER, GUIDANCE_SECTION } from './guidance.ts'
-import { CardService } from './service.ts'
+import { CardService, requesterFrom } from './service.ts'
 import { applyCardTool } from './tools.ts'
-import { TurnCardSet, type TurnCards } from './turn.ts'
+import { CARD_FENCE, TurnCardSet, type InlineCardTarget, type TurnCards } from './turn.ts'
 
 export { bundleCard, CARD_TYPES, CardSourceError, type CardBundle } from './bundle.ts'
 export { Config, type CardsConfig } from './config.ts'
@@ -49,7 +49,7 @@ export {
   type CardActionHandler, type CardGuardContext, type CardGuardResult, type CardInteractionGuard,
   type PublishedCard, type PublishRequest, type RehearseRequest,
 } from './service.ts'
-export { TurnCardSet, type TurnCards } from './turn.ts'
+export { CARD_FENCE, TurnCardSet, type InlineCardTarget, type TurnCards } from './turn.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -81,7 +81,21 @@ export class ImCardsService extends Service {
   async* [Service.init](): AsyncGenerator<() => Promise<void>, void> {
     const ctx = this.home
     await this.cards.open()
-    yield async () => { await this.cards.dispose() }
+    let offFence: (() => void) | undefined
+    if (this.im.fences !== undefined) {
+      offFence = this.im.fences.register({
+        lang: CARD_FENCE,
+        expressive: true,
+        open: fenceCtx => this.openFence(fenceCtx),
+      })
+      ctx.logger.info('im-card: registered %s fence renderer on ctx.im.fences', CARD_FENCE)
+    } else {
+      ctx.logger.warn('im-card: ctx.im.fences is unavailable on mounted @deepseek-ai/dsh-im (restart required to load updated harness)')
+    }
+    yield async () => {
+      offFence?.()
+      await this.cards.dispose()
+    }
     ctx.inject(['tools', 'fs', 'workingDirectory'], (scoped) => { applyCardTool(scoped, this.im, this.cards) })
     ctx.inject(['skills'], (scoped) => {
       const { description, body } = frontmatter(SKILL)
@@ -98,13 +112,29 @@ export class ImCardsService extends Service {
   }
 
   /**
-   * Open the cards of one streamed turn (consumed by `dsh-im-output-summary`).
+   * Open the cards of one streamed turn (legacy helper; new callers use `ctx.im.fences`).
    * @param activity - the turn.
    * @param chat - the chat the turn publishes into.
    * @returns the turn's card set.
    */
   turn(activity: ImActivity, chat: ImChatKey): TurnCards {
     return new TurnCardSet(this.cards, activity, chat, a => this.filesFor(a))
+  }
+
+  /**
+   * Open an inline `satori-tsx` fence session for `ctx.im.fences` (both direct `ctx.im.send` calls and streamed turns).
+   * Returns `undefined` when the send is not owned by a hosted session (leaving the block as ordinary Markdown).
+   */
+  openFence(fenceCtx: ImFenceContext): ImFenceSession | undefined {
+    const session = fenceCtx.session ?? fenceCtx.activity?.session.sessionId
+    if (session === undefined) return undefined
+    const requester = fenceCtx.requester ?? requesterFrom(fenceCtx.activity?.trigger?.sender)
+    const target: InlineCardTarget = {
+      session,
+      chat: fenceCtx.chat,
+      ...requester === undefined ? {} : { requester },
+    }
+    return new TurnCardSet(this.cards, target, () => this.filesForSession(session))
   }
 
   /**

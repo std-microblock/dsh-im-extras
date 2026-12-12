@@ -13,7 +13,8 @@ import {
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import type {
-  AcquireOutcome, AllowedUser, AutoGrantedCapability, CapabilityAcquireContext, CapabilityProvider, GrantStatus,
+  AcquireOutcome, AllowedUser, AutoGrantedCapability, CapabilityAcquireContext, CapabilityProvider,
+  GrantCapabilityInput, GrantCapabilityResult, GrantStatus,
   ImSessionAuth, RequestCapabilitiesInput, RequestCapabilitiesResult, SessionAclView,
   SessionAuthConfig, SessionAuthRecord, SessionGrantRecord, SessionGrantView, SessionUser,
 } from './api.ts'
@@ -257,6 +258,99 @@ export class SessionAuthHost implements ImSessionAuth {
     return this.grants.get(grantKey(sid, capabilityId))
   }
 
+  hasOwnerOnlyGrant(sessionId: string): boolean {
+    const sid = this.resolveSessionId(sessionId)
+    return this.grantsOfSession(sid).some(
+      grant => grant.status === 'active' && this.providers.get(grant.capabilityId)?.ownerOnly === true,
+    )
+  }
+
+  async grantCapability(input: GrantCapabilityInput): Promise<GrantCapabilityResult> {
+    await this.opened
+    const sid = this.resolveSessionId(input.sessionId)
+    const capId = input.capabilityId.trim()
+    const provider = this.providers.get(capId)
+    if (provider === undefined) {
+      return { ok: false, error: `未找到能力插件「${capId}」` }
+    }
+    const actor = cleanUser(input.grantor)
+    if (!actor.id) {
+      return { ok: false, error: '无法识别授权人身份' }
+    }
+    const authVerdict = provider.authorize?.(actor, {
+      sessionId: sid,
+      ...(input.chat === undefined ? {} : { chat: input.chat }),
+      action: 'grant',
+    })
+    if (authVerdict !== undefined && !authVerdict.ok) {
+      return { ok: false, error: authVerdict.error }
+    }
+    if (this.isExclusive(sid) && !this.canInteract(sid, actor.id)) {
+      return { ok: false, error: '当前会话已被其他成员独占' }
+    }
+
+    const existing = this.grants.get(grantKey(sid, capId))
+    if (existing?.status === 'active') {
+      const now = Date.now()
+      const auth = this.claimExclusiveSync(sid, actor, now, provider.ownerOnly === true)
+      await this.persistSession(auth)
+      return { ok: true, alreadyActive: true, grant: existing }
+    }
+
+    const now = Date.now()
+    let outcome: AcquireOutcome
+    try {
+      outcome = await provider.acquire({
+        sessionId: sid,
+        grantor: actor,
+        chat: (input.chat ?? '') as ImChatKey,
+        cardId: `direct:${capId}:${now}`,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        complete: async () => {},
+      })
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (outcome.status === 'failed') {
+      return { ok: false, error: outcome.error }
+    }
+    if (outcome.status !== 'granted') {
+      return { ok: false, error: outcome.message ?? '该能力需要异步交互授权，无法直接授予' }
+    }
+
+    const auth = this.claimExclusiveSync(sid, actor, now, provider.ownerOnly === true)
+    await this.persistSession(auth)
+
+    const mergedMeta = {
+      ...(outcome.meta ?? {}),
+      ...(input.meta ?? {}),
+    }
+    const grant: SessionGrantRecord = {
+      key: grantKey(sid, capId),
+      sessionId: sid,
+      capabilityId: capId,
+      status: 'active',
+      grantor: actor,
+      ...(input.chat === undefined ? {} : { chat: input.chat }),
+      ...(outcome.message === undefined ? {} : { statusMessage: outcome.message }),
+      ...(Object.keys(mergedMeta).length === 0 ? {} : { meta: mergedMeta }),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    }
+    this.grants.set(grant.key, grant)
+    await this.persistGrant(grant)
+    this.recordCardActor(sid, actor)
+
+    const notify = input.notify ?? 'none'
+    if (notify !== 'none') {
+      const text = input.notifyText
+        ?? `<im-auth capability="${capId}" user="${actor.id}" status="granted" />\n用户 ${userLabel(actor)} 已完成「${provider.title}」授权并独占当前会话。你现在可以使用已授权能力继续处理用户任务。`
+      await this.deliverNotice(sid, `auth-direct:${capId}:${now}`, notify, text, input.messageKey)
+    }
+
+    return { ok: true, grant }
+  }
+
   async requestCapabilities(request: RequestCapabilitiesInput): Promise<RequestCapabilitiesResult> {
     await this.opened
     const sid = this.resolveSessionId(request.sessionId)
@@ -281,6 +375,15 @@ export class SessionAuthHost implements ImSessionAuth {
           remaining.push(capId)
           continue
         }
+        const authVerdict = provider.authorize?.(requester, {
+          sessionId: sid,
+          chat: request.chat,
+          action: 'grant',
+        })
+        if (authVerdict !== undefined && !authVerdict.ok) {
+          remaining.push(capId)
+          continue
+        }
         let outcome: { status: 'granted'; message?: string; meta?: Record<string, unknown> } | undefined
         try {
           outcome = await provider.tryAutoAcquire({
@@ -297,8 +400,8 @@ export class SessionAuthHost implements ImSessionAuth {
           remaining.push(capId)
           continue
         }
-        if (!claimedSession) {
-          const auth = this.claimExclusiveSync(sid, requester, now)
+        if (!claimedSession || provider.ownerOnly === true) {
+          const auth = this.claimExclusiveSync(sid, requester, now, provider.ownerOnly === true)
           await this.persistSession(auth)
           claimedSession = true
         }
@@ -374,9 +477,9 @@ export class SessionAuthHost implements ImSessionAuth {
     return record !== undefined && record.parent !== undefined
   }
 
-  hasActiveGrant(agent: Agent | undefined, capabilityId: string): boolean {
+  hasActiveGrant(agent: { readonly session: { readonly id: string } } | undefined, capabilityId: string): boolean {
     if (agent === undefined) return false
-    const record = this.im.sessions.of(agent.session.id)
+    const record = this.im.sessions.of(agent.session.id as SessionId)
     if (record === undefined) return false
     return this.grants.get(grantKey(record.sessionId, capabilityId))?.status === 'active'
   }
@@ -394,6 +497,12 @@ export class SessionAuthHost implements ImSessionAuth {
       throw new ImError('capacity', 'Provide at least one valid platform user id to grant session access.')
     }
     const actor = this.requireHumanActor(record.sessionId)
+    if (this.hasOwnerOnlyGrant(record.sessionId)) {
+      const ownerId = this.sessions.get(record.sessionId)?.owner?.id ?? actor.id
+      if (normalized.some(candidate => candidate.id !== ownerId)) {
+        throw new ImError('access', '当前会话已获得仅限本人交互的提权能力，不能授权给其他成员。')
+      }
+    }
     const now = Date.now()
     const auth = this.claimExclusiveSync(record.sessionId, actor, now)
     let changed = false
@@ -538,6 +647,7 @@ export class SessionAuthHost implements ImSessionAuth {
     for (const grant of grants) {
       grant.status = 'revoked'
       grant.statusMessage = '运维在管理面板中解除了会话独占'
+      grant.meta = { ...(grant.meta ?? {}), operatorUnlocked: true }
       grant.updatedAt = now
       if (grant.cardId !== undefined) affectedCards.add(grant.cardId)
       await this.persistGrant(grant)
@@ -581,14 +691,23 @@ export class SessionAuthHost implements ImSessionAuth {
     const grants = this.grantsOfSession(record.sessionId)
     const grantByCap = new Map(grants.map(g => [g.capabilityId, g]))
 
+    const ownerOnly = this.hasOwnerOnlyGrant(record.sessionId)
     const lines: string[] = [
       '# 会话独占与能力授权 (im-session-auth)',
       '',
-      '你可以在回复中使用 ```satori-tsx 内联卡片或 `im_send_card` 发送预制组件 `<AuthRequest />` 来向用户申请会话独占或能力授权：',
-      '- 纯独占申请：`export default <AuthRequest reason="…" />`',
-      '- 申请一项或多项能力：`export default <AuthRequest capabilities={["feishu-project"]} reason="…" />`',
-      '- 一旦会话被独占，仅独占者及被显式授权的协作者可与该会话交互；当独占者或协作者在群里显式要求把权限分享给某人（例如 `@bot 给 @张三 我这个session的权限`）时，从消息提及或 `im_members` 取得其平台用户 id 并调用 `grant_session_access`；移出协作者用 `revoke_session_access`（不可移出独占者本人）；查看当前状态用 `get_session_access`。',
     ]
+    if (this.config.inlineCards !== false) {
+      lines.push(
+        '你可以在回复中使用 ```satori-tsx 内联卡片或 `im_send_card` 发送预制组件 `<AuthRequest />` 来向用户申请会话独占或能力授权：',
+        '- 纯独占申请：`export default <AuthRequest reason="…" />`',
+        '- 申请一项或多项能力：`export default <AuthRequest capabilities={["feishu-project"]} reason="…" />`',
+      )
+    }
+    if (ownerOnly) {
+      lines.push('- 本会话已启用仅限本人交互的提权独占：除独占者本人外，其他人无法与本会话交互，也不能通过 `grant_session_access` 共享给其他成员。')
+    } else {
+      lines.push('- 一旦会话被独占，仅独占者及被显式授权的协作者可与该会话交互；当独占者或协作者在群里显式要求把权限分享给某人（例如 `@bot 给 @张三 我这个session的权限`）时，从消息提及或 `im_members` 取得其平台用户 id 并调用 `grant_session_access`；移出协作者用 `revoke_session_access`（不可移出独占者本人）；查看当前状态用 `get_session_access`。')
+    }
 
     if (acl?.exclusive) {
       const names = acl.allowedUsers.map(u => userLabel(u)).join('、')
@@ -627,9 +746,31 @@ export class SessionAuthHost implements ImSessionAuth {
     const chat = message.chat.key
     const records = this.im.sessions.forChat(chat)
     const thread = message.thread?.id
-    const targeted = thread !== undefined
-      ? records.filter(record => record.bindings.some(binding => binding.chat === chat && binding.thread === thread))
-      : records.filter(record => record.bindings.some(binding => binding.chat === chat && binding.home === true && binding.thread === undefined))
+    const cmdName = message.command.name
+    const agents = this.ctx.get('agents') as { get?(id: string): { status?: string } | undefined } | undefined
+
+    let targeted: ImSessionRecord[]
+    if (thread !== undefined) {
+      targeted = records.filter(record => record.bindings.some(binding => binding.chat === chat && binding.thread === thread))
+    } else {
+      const homeNoThread = records.filter(record =>
+        record.bindings.some(binding => binding.chat === chat && binding.home === true && binding.thread === undefined),
+      )
+      // In threadless chats (e.g. QQ groups), task workers share `thread: undefined` with the chat router.
+      // Read-only or router-reset commands (`/help`, `/status`, `/clear`, `/new`) never act on task workers,
+      // and `/stop` only affects task workers that are currently running.
+      if (cmdName === 'help' || cmdName === 'status' || cmdName === 'clear' || cmdName === 'new') {
+        targeted = homeNoThread.filter(record => record.parent === undefined)
+      } else if (cmdName === 'stop') {
+        targeted = homeNoThread.filter(record =>
+          record.parent === undefined
+          || agents?.get === undefined
+          || agents.get(record.sessionId)?.status === 'running',
+        )
+      } else {
+        targeted = homeNoThread.filter(record => record.parent === undefined)
+      }
+    }
 
     const blocked = targeted.find(record => this.isExclusive(record.sessionId) && !this.canInteract(record.sessionId, message.sender.id))
     if (blocked === undefined) return await next()
@@ -897,9 +1038,20 @@ export class SessionAuthHost implements ImSessionAuth {
       return { ok: false, error: '当前会话已被其他成员独占' }
     }
 
+    // Check every requested capability's host-side `authorize` BEFORE claiming exclusivity.
+    let requiresOwnerOnly = false
+    for (const capId of requestedIds) {
+      const provider = this.providers.get(capId)
+      if (provider?.ownerOnly === true) requiresOwnerOnly = true
+      const verdict = provider?.authorize?.(actor, { sessionId: sid, chat: ctx.chat, action: 'grant' })
+      if (verdict !== undefined && !verdict.ok) {
+        return { ok: false, error: verdict.error }
+      }
+    }
+
     this.recordCardActor(sid, actor)
     const now = Date.now()
-    const auth = this.claimExclusiveSync(sid, actor, now)
+    const auth = this.claimExclusiveSync(sid, actor, now, requiresOwnerOnly)
     void this.persistSession(auth)
 
     if (requestedIds.length === 0) {
@@ -1044,6 +1196,20 @@ export class SessionAuthHost implements ImSessionAuth {
     const sid = this.resolveSessionId(ctx.session)
     if (this.isExclusive(sid) && !this.canInteract(sid, gate.user.id)) {
       return { ok: false, error: '当前会话已被其他成员独占' }
+    }
+    const payload = (ctx.payload !== null && typeof ctx.payload === 'object' ? ctx.payload : {}) as Record<string, unknown>
+    const requestedIds = Array.isArray(payload.capabilities)
+      ? payload.capabilities.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map(v => v.trim())
+      : []
+    for (const capId of requestedIds) {
+      const verdict = this.providers.get(capId)?.authorize?.(gate.user, {
+        sessionId: sid,
+        chat: ctx.chat,
+        action: 'decline',
+      })
+      if (verdict !== undefined && !verdict.ok) {
+        return { ok: false, error: verdict.error }
+      }
     }
     this.recordCardActor(sid, gate.user)
     void this.deliverNotice(
@@ -1342,9 +1508,20 @@ export class SessionAuthHost implements ImSessionAuth {
     return actor
   }
 
-  private claimExclusiveSync(sessionId: SessionId, actor: SessionUser, now: number): SessionAuthRecord {
+  private claimExclusiveSync(
+    sessionId: SessionId,
+    actor: SessionUser,
+    now: number,
+    ownerOnly = false,
+  ): SessionAuthRecord {
     const existing = this.sessions.get(sessionId)
     if (existing !== undefined && existing.exclusive) {
+      if (ownerOnly) {
+        existing.owner = actor
+        existing.allowedUsers = [{ ...actor, addedAt: now }]
+        existing.updatedAt = now
+        return existing
+      }
       if (existing.owner?.id === actor.id && existing.owner.name === undefined && actor.name !== undefined) {
         existing.owner.name = actor.name
       }

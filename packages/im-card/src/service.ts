@@ -621,6 +621,22 @@ export class CardService {
   }
 
   /**
+   * Discard a slot card whose host message was never published (failed, dropped, or abandoned before adoption).
+   * Disposes the live VM, cancels timers/requests, and deletes the un-adopted card record from storage.
+   */
+  async discardSlot(id: string): Promise<void> {
+    this.drop(id)
+    clearTimeout(this.sleepers.get(id))
+    this.sleepers.delete(id)
+    if (this.domain === undefined) return
+    try {
+      await this.table().delete(id)
+    } catch {
+      // Best-effort cleanup during failure/shutdown.
+    }
+  }
+
+  /**
    * The latest elements of a slot card (what a still-streaming turn embeds).
    * @param id - card id.
    * @returns the elements, or `undefined` when the card is not live.

@@ -61,11 +61,13 @@ export {
   PROGRESS_SUMMARY_TIMEOUT_CODE, ProgressSummarizer,
   type ImProgressSummaryEventData, type ImProgressSummaryRequestEventData, type ProgressListener, type ProgressSource,
 } from './progress.ts'
-export { CARD_FENCE, segmentsOf, type AnswerSegment, type TurnCardService, type TurnCards } from './cards.ts'
+export {
+  adaptLegacyTurnCards, CARD_FENCE, segmentsOf, type AnswerSegment, type TurnCardService, type TurnCards,
+} from './cards.ts'
 export { type ImStreamingMessage, type StreamingPart } from './events.ts'
 export { normalizeSummary, progressPrompt } from './prompt.ts'
 export {
-  SummaryRenderer, SUMMARY_RENDERER_ID, type MessageComposer, type StopClick, type SummaryLog,
+  SummaryRenderer, SUMMARY_RENDERER_ID, type MessageComposer, type MessageEditor, type StopClick, type SummaryLog,
 } from './renderer.ts'
 export { applyNoOutputTool, GUIDANCE, GUIDANCE_ORDER, GUIDANCE_SECTION, NO_OUTPUT_TOOL } from './tools.ts'
 export {
@@ -93,14 +95,24 @@ export function apply(ctx: Context, config: SummaryConfig): void {
     await handles.start()
     return () => handles.dispose()
   })
-  // `imCards` (dsh-im-card) is optional: without it a card block stays a code block. The message itself is composed
-  // through `im/streaming-message`, so whichever plugins know something about this turn can add it in place.
+  // Registered fenced block renderers (`ctx.im.fences`: `satori-tsx`, `mermaid`, …) are consumed generically;
+  // legacy `ctx.imCards` fallback only activates if running against an older IM host without `fences`.
   const renderer = new SummaryRenderer(config, progress, ctx.logger,
-    () => ctx.get('imCards') as TurnCardService | undefined,
+    () => (ctx.im.fences !== undefined ? undefined : ctx.get('imCards') as TurnCardService | undefined),
     (message, next) => ctx.waterfall('im/streaming-message', message, next),
     () => ctx.get('imAuth') !== undefined,
-    handles)
+    handles,
+    async (chat, handle, content) => {
+      const bot = ctx.im.bot(chat) as { edit?: (h: unknown, c: unknown, opts?: { strategy?: string }) => Promise<unknown> } | undefined
+      if (typeof bot?.edit !== 'function') return
+      await bot.edit(handle, content, { strategy: 'in-place' })
+    },
+    () => ctx.im.fences)
+  ctx.effect(() => () => renderer.dispose())
   ctx.effect(() => ctx.im.outputs.register(renderer))
+  ctx.on('im/streaming-refresh', (sessionId) => {
+    renderer.refresh(sessionId)
+  })
   // If a fresh external input (such as a steered IM message) enters an already-silenced turn mid-flight, re-enable
   // output so the new request's answer is not silently swallowed by an earlier `no_output` call.
   ctx.on('session/event', (session, event) => {
@@ -140,6 +152,9 @@ export function apply(ctx: Context, config: SummaryConfig): void {
       }
     }
     renderer.stoppedBy({ id, user: event.user })
+    void event.raw?.respond?.({
+      toast: { type: 'info', content: '正在停止当前运行…' },
+    })
     void ctx.im.sessions.stop(record.sessionId).catch((error: unknown) => {
       ctx.logger.warn('IM stop button could not stop session %s: %s', record.sessionId, error)
     })

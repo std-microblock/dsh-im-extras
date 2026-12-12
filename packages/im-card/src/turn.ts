@@ -1,61 +1,102 @@
 /**
- * The cards of one streamed turn: the {@link TurnCardService} the summary renderer consumes. A ```` ```satori-tsx ````
- * block is compiled and mounted once its closing fence arrives; until then (and while the VM starts) its place shows
- * a placeholder line, and a block that fails shows the error. The turn renderer republishes its message whenever a
- * card changes; once the turn ends, the card service owns the message and republishes it on later changes.
+ * Inline `satori-tsx` fence session: backs both `ctx.im.fences` (used by `ctx.im.send` and streamed output renderers
+ * such as `dsh-im-output-summary`) and the legacy {@link TurnCards} contract.
+ *
+ * A ```` ```satori-tsx ```` block is compiled and mounted once its closing fence arrives; until then (and while the VM
+ * starts) its place shows a placeholder line, and a block that fails shows the error. While streaming, state changes
+ * ask the host to republish; once published, {@link TurnCardSet.adopt} hands the message handle over to
+ * {@link CardService.adoptHost}. If the send fails or is dropped before adoption, {@link TurnCardSet.dispose} with
+ * `{ adopted: false }` discards the un-adopted slot cards.
  *
  * @module dsh-im-card/turn
  */
 import { randomBytes } from 'node:crypto'
 import { h, type Element, type MessageHandle } from '@deepseek-ai/cordis-plugin-im-core'
-import type { ImActivity, ImChatKey } from '@deepseek-ai/dsh-im'
+import type { ImActivity, ImChatKey, ImFenceSession } from '@deepseek-ai/dsh-im'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { bundleCard, normalizePath, type CardFiles } from './bundle.ts'
 import { CardService, requesterFrom } from './service.ts'
 
-/** The structural contract `dsh-im-output-summary` consumes (kept in sync with its `cards.ts`). */
-export interface TurnCards {
+/** The fence language registered by `dsh-im-card`. */
+export const CARD_FENCE = 'satori-tsx'
+
+/** Legacy structural contract kept for backward compatibility with callers that invoke `ctx.imCards.turn()`. */
+export interface TurnCards extends ImFenceSession {
   render(index: number, source: string, complete: boolean): Element[]
   slot(index: number): Element
   attach(update: () => void): void
   adopt(handle: MessageHandle, slotted: Element<'message'>): Promise<void>
   readonly count: number
+  readonly adoptCount: number
   /** Resolves once every card block started so far has mounted or failed. */
   settle(): Promise<void>
-  dispose(): void
+  dispose(options?: { readonly adopted?: boolean }): void
 }
 
 /** Reads the files an inline card imports, relative to its session's working directory. */
 export type FilesFor = (activity: ImActivity) => Promise<{ files: CardFiles; cwd: string } | undefined>
+
+/** Target identity for one inline card session (either a streamed turn or a direct `ctx.im.send`). */
+export interface InlineCardTarget {
+  readonly session: SessionId
+  readonly chat: ImChatKey
+  readonly requester?: { readonly id: string; readonly name?: string }
+}
 
 type SlotState =
   | { kind: 'starting'; source: string }
   | { kind: 'live'; id: string }
   | { kind: 'failed'; error: string }
 
-/** One turn's cards. */
+/** One message's or turn's inline `satori-tsx` cards. */
 export class TurnCardSet implements TurnCards {
   private readonly slots = new Map<number, SlotState>()
   private readonly host = `turn-${randomBytes(6).toString('hex')}`
   private detach: (() => void) | undefined
   private update: (() => void) | undefined
   private readonly pending = new Set<Promise<void>>()
+  private abandoned = false
 
   private readonly service: CardService
-  private readonly activity: ImActivity
-  private readonly chat: ImChatKey
-  private readonly filesFor: FilesFor
+  private readonly target: InlineCardTarget
+  private readonly loadFiles: () => Promise<{ files: CardFiles; cwd: string } | undefined>
 
-  constructor(service: CardService, activity: ImActivity, chat: ImChatKey, filesFor: FilesFor) {
+  constructor(service: CardService, activity: ImActivity, chat: ImChatKey, filesFor: FilesFor)
+  constructor(
+    service: CardService,
+    target: InlineCardTarget,
+    loadFiles: () => Promise<{ files: CardFiles; cwd: string } | undefined>,
+  )
+  constructor(
+    service: CardService,
+    targetOrActivity: ImActivity | InlineCardTarget,
+    chatOrLoadFiles: ImChatKey | (() => Promise<{ files: CardFiles; cwd: string } | undefined>),
+    filesFor?: FilesFor,
+  ) {
     this.service = service
-    this.activity = activity
-    this.chat = chat
-    this.filesFor = filesFor
+    if (typeof chatOrLoadFiles === 'function') {
+      this.target = targetOrActivity as InlineCardTarget
+      this.loadFiles = chatOrLoadFiles
+    } else {
+      const activity = targetOrActivity as ImActivity
+      const requester = requesterFrom(activity.trigger?.sender)
+      this.target = {
+        session: activity.session.sessionId,
+        chat: chatOrLoadFiles,
+        ...requester === undefined ? {} : { requester },
+      }
+      this.loadFiles = () => filesFor!(activity)
+    }
   }
 
   get count(): number {
     let n = 0
     for (const state of this.slots.values()) if (state.kind === 'live') n++
     return n
+  }
+
+  get adoptCount(): number {
+    return this.count
   }
 
   attach(update: () => void): void {
@@ -100,9 +141,17 @@ export class TurnCardSet implements TurnCards {
     while (this.pending.size > 0) await Promise.allSettled([...this.pending])
   }
 
-  dispose(): void {
+  dispose(options?: { readonly adopted?: boolean }): void {
     this.detach?.()
     this.detach = undefined
+    this.update = undefined
+    if (options?.adopted === false) {
+      this.abandoned = true
+      for (const state of this.slots.values()) {
+        if (state.kind === 'live') void this.service.discardSlot(state.id)
+      }
+      this.slots.clear()
+    }
   }
 
   private ids(): string[] {
@@ -117,21 +166,24 @@ export class TurnCardSet implements TurnCards {
 
   private async start(index: number, source: string): Promise<void> {
     try {
-      const where = await this.filesFor(this.activity)
+      const where = await this.loadFiles()
       const files: CardFiles = where?.files ?? { read: async () => undefined }
       const bundle = await bundleCard({ inline: source, cwd: normalizePath(where?.cwd ?? '/') }, files, {
         maxModules: this.service.config.maxModules, maxBytes: this.service.config.maxSourceBytes,
       })
-      // The message that started the turn names the person the card answers (quick replies default to them). A bot
-      // that only posted an alert names nobody: it cannot press a button, so the card asks whoever is reading it.
-      const requester = requesterFrom(this.activity.trigger?.sender)
+      if (this.abandoned) return
       const card = await this.service.mountSlot({
-        bundle, props: {}, session: this.activity.session.sessionId, chat: this.chat, host: this.host, index,
+        bundle, props: {}, session: this.target.session, chat: this.target.chat, host: this.host, index,
         ...where?.cwd === undefined ? {} : { cwd: where.cwd },
-        ...requester === undefined ? {} : { requester },
+        ...this.target.requester === undefined ? {} : { requester: { ...this.target.requester } },
       })
+      if (this.abandoned) {
+        await this.service.discardSlot(card.id)
+        return
+      }
       this.slots.set(index, { kind: 'live', id: card.id })
     } catch (error) {
+      if (this.abandoned) return
       this.slots.set(index, { kind: 'failed', error: (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? '' })
     }
     this.update?.()

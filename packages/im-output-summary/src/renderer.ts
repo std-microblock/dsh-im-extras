@@ -30,9 +30,9 @@
  * The stream scheduler of the core coalesces these updates, so `update()` may be called for every delta.
  */
 import type { Child, Element, MessageHandle, MessageStream, StreamStrategy } from '@deepseek-ai/cordis-plugin-im-core'
-import { h } from '@deepseek-ai/cordis-plugin-im-core'
+import { directive, EXPRESSIVE_DIRECTIVE, h, readDirectives } from '@deepseek-ai/cordis-plugin-im-core'
 import type {
-  ImActivity, ImActivityChange, ImChatKey, ImOutputIO, ImOutputRenderer, ImTurnOutput,
+  ImActivity, ImActivityChange, ImChatKey, ImFenceBatch, ImFences, ImOutputIO, ImOutputRenderer, ImTurnOutput,
 } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SummaryConfig } from './config.ts'
@@ -40,11 +40,11 @@ import type { ImStreamingMessage, StreamingPart } from './events.ts'
 import type { StreamHandleStore } from './handles.ts'
 import { stringsOf } from './locale.ts'
 import type { ProgressSource } from './progress.ts'
-import type { TurnCardService } from './cards.ts'
+import { adaptLegacyTurnCards, type TurnCardService } from './cards.ts'
 import { NO_OUTPUT_TOOL } from './tools.ts'
 import {
   answerOf, boundedAnswer, closingContent, failureOf, finalContent, footerLine, runningContent, slottedContent,
-  stopTargetOf, type SummaryPlan,
+  stopButton, stopTargetOf, type SummaryPlan,
 } from './view.ts'
 
 /** `spec.output` value that selects this renderer. */
@@ -55,6 +55,44 @@ export const SUMMARY_RENDERER_ID = 'summary'
  * rather than the context, so a test drives the renderer without one.
  */
 export type MessageComposer = (message: ImStreamingMessage, next: () => Child[]) => Child[]
+
+/** In-place message editor used to refresh a settled collapsed `process` card when background state changes. */
+export type MessageEditor = (chat: ImChatKey, handle: MessageHandle, content: Element<'message'>) => Promise<void>
+
+/** Maximum number of recent collapsed `process` cards retained for post-turn live status refresh. */
+const MAX_SETTLED_PROCESS_CARDS = 128
+
+/** Debounce window before editing a settled collapsed `process` card after an external state change. */
+const PROCESS_REFRESH_DEBOUNCE_MS = 300
+
+interface SettledProcessCard {
+  readonly chat: ImChatKey
+  readonly handle: MessageHandle
+  readonly activity: ImActivity
+  readonly part: 'process' | 'closing'
+  readonly base: () => Child[]
+  lastSerialized: string
+  timer: ReturnType<typeof setTimeout> | undefined
+  inFlight: Promise<void> | undefined
+  pending: boolean
+}
+
+type SettledCardRecorder = (
+  chat: ImChatKey,
+  handle: MessageHandle,
+  activity: ImActivity,
+  part: 'process' | 'closing',
+  base: () => Child[],
+  serialized: string,
+) => void
+
+function serializeChildren(children: readonly Child[]): string {
+  try {
+    return JSON.stringify(children)
+  } catch {
+    return ''
+  }
+}
 
 /** The bit of a logger this renderer uses: one line per turn, so an operator can see what a card was allowed to show. */
 export interface SummaryLog {
@@ -90,6 +128,12 @@ export class SummaryRenderer implements ImOutputRenderer {
   private readonly silencedTurns = new Map<SessionId, number>()
 
   /**
+   * Recent collapsed `process` / `closing` cards retained so post-turn refreshes (e.g. a lingering background job or
+   * subagent finishing or getting stopped from the card) update the card in place.
+   */
+  private readonly settledCards = new Map<SessionId, SettledProcessCard>()
+
+  /**
    * The failure each session last reported to its chat, as the reader saw it. A session whose next turn fails the
    * same way says nothing new: one dropped execution environment used to post the same card into a group once per
    * wake — three times in forty seconds on 2026-11-23 — until a turn succeeded again.
@@ -102,6 +146,9 @@ export class SummaryRenderer implements ImOutputRenderer {
    * @param logger - optional diagnostic sink for the per-turn rendering plan.
    * @param cards - looked up per turn: the card service may mount after this renderer.
    * @param compose - the contribution waterfall; without it the message is only what this renderer builds.
+   * @param hasAuth - whether session auth guard is active.
+   * @param handles - persistent stream handle store across restarts.
+   * @param editMessage - optional in-place message editor for refreshing settled `process` cards.
    */
   constructor(
     readonly config: SummaryConfig,
@@ -111,19 +158,118 @@ export class SummaryRenderer implements ImOutputRenderer {
     readonly compose?: MessageComposer,
     readonly hasAuth?: () => boolean,
     readonly handles?: StreamHandleStore,
+    readonly editMessage?: MessageEditor,
+    readonly fences?: () => ImFences | undefined,
   ) {}
 
   begin(activity: ImActivity, io: ImOutputIO): ImTurnOutput {
     const sessionId = activity.session.sessionId
+    this.dropSettledCard(sessionId)
     const silenced = this.silencedTurns.get(sessionId)
     if (silenced !== undefined && activity.turn > silenced) this.silencedTurns.delete(sessionId)
     const silent = this.silencedTurns.get(sessionId) === activity.turn
     const turn = new SummaryTurn(activity, io, this.config, () => {
       if (this.turns.get(sessionId) === turn) this.turns.delete(sessionId)
     }, this.failures, this.config.progress ? this.progress : undefined, this.logger, this.cards?.(), this.compose,
-    this.hasAuth, this.handles, silent)
+    this.hasAuth, this.handles, (chat, handle, settledActivity, part, base, serialized) => {
+      this.rememberSettledCard(sessionId, chat, handle, settledActivity, part, base, serialized)
+    }, silent, this.fences?.())
     this.turns.set(sessionId, turn)
     return turn
+  }
+
+  /**
+   * Request a redraw of one session's live streaming card — or, after the turn ended, its collapsed `process` /
+   * `closing` card — when contributed status (background jobs, subagents, todos, rules) changed.
+   * @param sessionId - hosted session to refresh.
+   * @returns whether a live or settled card was scheduled for refresh.
+   */
+  refresh(sessionId: SessionId): boolean {
+    const active = this.turns.get(sessionId)
+    if (active !== undefined) return active.refresh()
+    const settled = this.settledCards.get(sessionId)
+    if (settled === undefined || this.editMessage === undefined || this.compose === undefined) return false
+    this.scheduleSettledRefresh(sessionId, settled)
+    return true
+  }
+
+  /** Clear pending post-turn refresh timers on plugin disposal. */
+  dispose(): void {
+    for (const entry of this.settledCards.values()) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+    }
+    this.settledCards.clear()
+  }
+
+  private dropSettledCard(sessionId: SessionId): void {
+    const existing = this.settledCards.get(sessionId)
+    if (existing !== undefined) {
+      if (existing.timer !== undefined) clearTimeout(existing.timer)
+      this.settledCards.delete(sessionId)
+    }
+  }
+
+  private rememberSettledCard(
+    sessionId: SessionId,
+    chat: ImChatKey,
+    handle: MessageHandle,
+    activity: ImActivity,
+    part: 'process' | 'closing',
+    base: () => Child[],
+    lastSerialized: string,
+  ): void {
+    if (this.editMessage === undefined || this.compose === undefined) return
+    this.dropSettledCard(sessionId)
+    if (this.settledCards.size >= MAX_SETTLED_PROCESS_CARDS) {
+      const oldest = this.settledCards.keys().next().value
+      if (oldest !== undefined) this.dropSettledCard(oldest)
+    }
+    this.settledCards.set(sessionId, {
+      chat, handle, activity, part, base, lastSerialized,
+      timer: undefined, inFlight: undefined, pending: false,
+    })
+  }
+
+  private scheduleSettledRefresh(sessionId: SessionId, entry: SettledProcessCard): void {
+    if (entry.inFlight !== undefined) {
+      entry.pending = true
+      return
+    }
+    if (entry.timer !== undefined) return
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      if (this.settledCards.get(sessionId) !== entry) return
+      void this.flushSettledRefresh(sessionId, entry)
+    }, PROCESS_REFRESH_DEBOUNCE_MS)
+    entry.timer.unref()
+  }
+
+  private async flushSettledRefresh(sessionId: SessionId, entry: SettledProcessCard): Promise<void> {
+    if (this.settledCards.get(sessionId) !== entry || this.editMessage === undefined || this.compose === undefined) return
+    const children = this.compose({ activity: entry.activity, part: entry.part }, entry.base)
+    if (children.length === 0) return
+    const serialized = serializeChildren(children)
+    if (serialized !== '' && serialized === entry.lastSerialized) return
+    const run = (async () => {
+      try {
+        await this.editMessage!(entry.chat, entry.handle, h('message', ...children))
+        entry.lastSerialized = serialized
+      } catch (error: unknown) {
+        this.logger?.warn('IM output summary could not refresh settled card for session %s: %s',
+          sessionId, error instanceof Error ? error.message : String(error))
+        this.dropSettledCard(sessionId)
+      }
+    })()
+    entry.inFlight = run
+    try {
+      await run
+    } finally {
+      if (entry.inFlight === run) entry.inFlight = undefined
+      if (entry.pending && this.settledCards.get(sessionId) === entry) {
+        entry.pending = false
+        this.scheduleSettledRefresh(sessionId, entry)
+      }
+    }
   }
 
   /**
@@ -243,7 +389,9 @@ class SummaryTurn implements ImTurnOutput {
     private readonly compose?: MessageComposer,
     private readonly hasAuth?: () => boolean,
     private readonly handles?: StreamHandleStore,
+    private readonly onSettledCard?: SettledCardRecorder,
     silentInitially = false,
+    private readonly fenceRegistry?: ImFences,
   ) {
     this.latest = activity
     this.silent = silentInitially
@@ -284,7 +432,7 @@ class SummaryTurn implements ImTurnOutput {
       }
       this.handles?.clear(sessionId)
       this.unwatch?.()
-      this.plan?.cards?.dispose()
+      this.plan?.fences?.dispose({ adopted: false })
       return
     }
     if (view.disposed) {
@@ -293,7 +441,7 @@ class SummaryTurn implements ImTurnOutput {
       this.unwatch?.()
       const stream = this.ready === undefined ? undefined : await this.ready
       const plan = this.plan ?? this.resolveFinalPlan(view)
-      plan.cards?.dispose()
+      plan.fences?.dispose({ adopted: false })
       if (this.published && stream !== undefined && plan.editing) {
         if (stream.handle !== undefined) this.handles?.save(sessionId, this.io.chat, stream.handle)
         const restarting = h('message', ...this.contribute('progress', view, () => [
@@ -314,11 +462,17 @@ class SummaryTurn implements ImTurnOutput {
       this.unwatch?.()
       const stream = this.ready === undefined ? undefined : await this.ready
       const plan = this.plan ?? this.resolveFinalPlan(view)
-      plan.cards?.dispose()
+      plan.fences?.dispose({ adopted: false })
       if (this.published && stream !== undefined) {
         const processChildren = plan.editing ? this.contribute('process', view, () => []) : []
-        if (processChildren.length > 0) await this.closeStream(stream, h('message', ...processChildren), view)
-        else await stream.abort({ recall: true, reason: 'repeated failure' })
+        if (processChildren.length > 0) {
+          const closed = await this.closeStreamHandle(stream, h('message', ...processChildren), view)
+          if (closed.handle !== undefined) {
+            this.onSettledCard?.(this.io.chat, closed.handle, view, 'process', () => [], serializeChildren(processChildren))
+          }
+        } else {
+          await stream.abort({ recall: true, reason: 'repeated failure' })
+        }
       }
       this.logger?.info('IM output summary of session %s repeats the failure its chat already read; staying quiet', sessionId)
       return
@@ -327,12 +481,16 @@ class SummaryTurn implements ImTurnOutput {
     // The watch is installed once the stream settles, which may be after this turn ended.
     this.unwatch?.()
     const plan = this.plan ?? this.resolveFinalPlan(view)
-    const cards = plan.cards
-    if (cards !== undefined) {
-      // A complete card block whose closing fence arrived in the last delta has to be started (and awaited) before the
-      // final content is built; otherwise the settled message would keep its loading placeholder.
+    if (plan.fences === undefined) {
+      const opened = this.openFences(view)
+      if (opened !== undefined) plan.fences = opened
+    }
+    const fences = plan.fences
+    if (fences !== undefined) {
+      // A complete fence block whose closing fence arrived in the last delta has to be started (and awaited) before
+      // the final content is built; otherwise the settled message would keep its loading placeholder.
       finalContent(view, plan)
-      await cards.settle()
+      await fences.settle()
     }
     const hasResultOrError = finalContent(view, plan) !== undefined || view.status === 'error'
     const hasStreamedCard = this.published && stream !== undefined && plan.editing
@@ -341,26 +499,32 @@ class SummaryTurn implements ImTurnOutput {
       let processKept = false
       const processChildren = hasStreamedCard ? this.contribute('process', view, () => []) : []
       if (hasStreamedCard && processChildren.length > 0) {
-        processKept = await this.closeStream(stream, h('message', ...processChildren), view)
+        const closed = await this.closeStreamHandle(stream, h('message', ...processChildren), view)
+        processKept = closed.ok
+        if (closed.ok && closed.handle !== undefined) {
+          this.onSettledCard?.(this.io.chat, closed.handle, view, 'process', () => [], serializeChildren(processChildren))
+        }
       }
       const settled = this.settled(view, plan, processKept)
       const outgoing = settled ?? this.closing(view, plan, processKept)
       const settleInStream = stream !== undefined && (!plan.editing || (this.published && processChildren.length === 0))
 
-      if (cards !== undefined && settled !== undefined && cards.count > 0) {
-        const slotted = slottedContent(boundedAnswer(view, plan.maxChars, plan.strings), plan,
-          footerLine(view, plan))
+      if (fences !== undefined && settled !== undefined && fences.adoptCount > 0) {
+        const answer = boundedAnswer(view, plan.maxChars, plan.strings, fences)
+        const footer = footerLine(view, plan)
         const result = settleInStream
           ? await this.closeWith(stream, settled, view)
           : (await this.io.send(settled)).handle
-        cards.dispose()
-        if (result !== undefined && slotted !== undefined) {
-          await cards.adopt(result, h('message',
-            ...this.contribute('settled', view, () => slotted, { hasProcessMessage: processKept })))
+        if (result !== undefined) {
+          await fences.adopt(result, lang => h('message',
+            ...this.contribute('settled', view, () => slottedContent(answer, plan, footer, lang) ?? [], { hasProcessMessage: processKept })))
+          fences.dispose({ adopted: true })
+        } else {
+          fences.dispose({ adopted: false })
         }
         return
       }
-      cards?.dispose()
+      fences?.dispose({ adopted: true })
       if (settleInStream) {
         // The full update carries the final answer and drops the stop button; a card whose turn ended must not keep
         // offering one, so a refused edit is retried once before the answer goes out as a plain message.
@@ -370,11 +534,19 @@ class SummaryTurn implements ImTurnOutput {
       return
     }
 
-    cards?.dispose()
+    fences?.dispose({ adopted: false })
     if (view.status === 'cancelled') {
-      const closing = this.closing(view, plan, false)
+      const closingBase = () => closingContent(view, plan)
+      const closingChildren = this.contribute('closing', view, closingBase, { hasProcessMessage: false })
+      const closing = h('message', ...closingChildren)
       if (stream !== undefined && (this.published || !plan.editing)) {
-        if (await this.closeStream(stream, closing, view)) return
+        const closed = await this.closeStreamHandle(stream, closing, view)
+        if (closed.ok) {
+          if (plan.editing && closed.handle !== undefined) {
+            this.onSettledCard?.(this.io.chat, closed.handle, view, 'closing', closingBase, serializeChildren(closingChildren))
+          }
+          return
+        }
       }
       await this.io.send(closing)
       return
@@ -384,7 +556,10 @@ class SummaryTurn implements ImTurnOutput {
     if (plan.editing) {
       const processChildren = this.contribute('process', view, () => [])
       if (processChildren.length > 0) {
-        await this.closeStream(stream, h('message', ...processChildren), view)
+        const closed = await this.closeStreamHandle(stream, h('message', ...processChildren), view)
+        if (closed.ok && closed.handle !== undefined) {
+          this.onSettledCard?.(this.io.chat, closed.handle, view, 'process', () => [], serializeChildren(processChildren))
+        }
         return
       }
     }
@@ -428,7 +603,7 @@ class SummaryTurn implements ImTurnOutput {
     this.silent = false
     this.epoch += 1
     this.ready = undefined
-    this.plan?.cards?.dispose()
+    this.plan?.fences?.dispose({ adopted: false })
     this.plan = undefined
     this.published = false
     this.withdrawn = false
@@ -443,6 +618,16 @@ class SummaryTurn implements ImTurnOutput {
       'IM output summary unsilences turn %d of session %s after new input arrived (skipping %d prior segments)',
       this.latest.turn, this.latest.session.sessionId, this.segmentOffset,
     )
+    this.publish(this.latest)
+    return true
+  }
+
+  /**
+   * Re-publish the running card with fresh plugin contributions (without prematurely opening an unopened card).
+   * @returns whether a refresh was triggered.
+   */
+  refresh(): boolean {
+    if (this.closed || this.silent || !this.published) return false
     this.publish(this.latest)
     return true
   }
@@ -479,6 +664,27 @@ class SummaryTurn implements ImTurnOutput {
   }
 
   /**
+   * Close the streamed message with the turn's settled content and return whether it succeeded plus the handle.
+   */
+  private async closeStreamHandle(
+    stream: MessageStream, content: Element<'message'>, activity: ImActivity,
+  ): Promise<{ ok: boolean; handle?: MessageHandle }> {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const result = await stream.close(content)
+        const handle = result?.handle ?? stream.handle
+        return handle === undefined ? { ok: true } : { ok: true, handle }
+      } catch (error) {
+        if (attempt === 1) continue
+        this.logger?.warn('IM output summary of session %s could not close its progress message, so the closing content '
+          + 'goes out as a message instead: %s', activity.session.sessionId,
+        error instanceof Error ? error.message : String(error))
+      }
+    }
+    return { ok: false }
+  }
+
+  /**
    * Close the streamed message with the turn's settled content. The platform refuses an occasional edit (an expired
    * card, a transient answer), so one refusal is retried before the content has to go out as a plain message.
    * @param stream - the turn's message stream.
@@ -487,18 +693,7 @@ class SummaryTurn implements ImTurnOutput {
    * @returns whether the streamed message took the content.
    */
   private async closeStream(stream: MessageStream, content: Element<'message'>, activity: ImActivity): Promise<boolean> {
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        await stream.close(content)
-        return true
-      } catch (error) {
-        if (attempt === 1) continue
-        this.logger?.warn('IM output summary of session %s could not close its progress message, so the closing content '
-          + 'goes out as a message instead: %s', activity.session.sessionId,
-        error instanceof Error ? error.message : String(error))
-      }
-    }
-    return false
+    return (await this.closeStreamHandle(stream, content, activity)).ok
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -583,11 +778,10 @@ class SummaryTurn implements ImTurnOutput {
       sessionId: activity.session.sessionId,
       ...this.stopper === undefined ? {} : { stoppedBy: this.stopper },
     }
-    // Cards need a message that can be rewritten: an appended or final-only stream could never show a card's change.
-    if (this.cardService !== undefined && plan.editing) {
-      const cards = this.cardService.turn(activity, this.io.chat)
-      cards.attach(() => { if (!this.closed && !this.silent && this.epoch === epoch) this.publish(this.latest) })
-      plan.cards = cards
+    // Live fenced blocks (cards, diagrams, …) need a rewritable message while streaming; non-editing streams expand on `end()`.
+    if (plan.editing) {
+      const fences = this.openFences(activity, epoch)
+      if (fences !== undefined) plan.fences = fences
     }
     this.logger?.info('IM output summary begins turn %d of %s in %s (editing=%s stop=%s progress=%s)',
       activity.turn, activity.session.sessionId, this.io.chat, plan.editing, plan.showStop,
@@ -619,10 +813,39 @@ class SummaryTurn implements ImTurnOutput {
       sessionId: activity.session.sessionId,
       ...this.stopper === undefined ? {} : { stoppedBy: this.stopper },
     }
-    if (this.cardService !== undefined) {
-      plan.cards = this.cardService.turn(activity, this.io.chat)
-    }
+    const fences = this.openFences(activity)
+    if (fences !== undefined) plan.fences = fences
     return plan
+  }
+
+  /** Open the fence batch for this turn (`ctx.im.fences` first, falling back to legacy `TurnCardService`). */
+  private openFences(activity: ImActivity, attachEpoch?: number): ImFenceBatch | undefined {
+    const registry = this.fenceRegistry
+    if (registry !== undefined && registry.size > 0) {
+      const sender = activity.trigger?.sender
+      const requester = sender !== undefined && sender.id && !sender.self && !sender.isBot
+        ? (sender.name === undefined ? { id: sender.id } : { id: sender.id, name: sender.name })
+        : undefined
+      const batch = registry.open({
+        chat: this.io.chat,
+        session: activity.session.sessionId,
+        ...requester === undefined ? {} : { requester },
+        activity,
+        streaming: true,
+      })
+      if (attachEpoch !== undefined) {
+        batch.attach(() => { if (!this.closed && !this.silent && this.epoch === attachEpoch) this.publish(this.latest) })
+      }
+      return batch
+    }
+    if (this.cardService !== undefined) {
+      const cards = this.cardService.turn(activity, this.io.chat)
+      if (attachEpoch !== undefined) {
+        cards.attach(() => { if (!this.closed && !this.silent && this.epoch === attachEpoch) this.publish(this.latest) })
+      }
+      return adaptLegacyTurnCards(cards)
+    }
+    return undefined
   }
 
   /**
@@ -631,8 +854,29 @@ class SummaryTurn implements ImTurnOutput {
    * @returns the message, or `undefined` when there is nothing to show yet.
    */
   private running(activity: ImActivity): Element<'message'> | undefined {
-    const children = runningContent(activity, this.plan!, this.summary)
-    return children === undefined ? undefined : h('message', ...this.contribute('progress', activity, () => children))
+    const plan = this.plan!
+    if (!plan.editing) {
+      const children = runningContent(activity, plan, this.summary)
+      return children === undefined ? undefined : h('message', ...this.contribute('progress', activity, () => children))
+    }
+    const stop = plan.showStop ? stopButton(plan) : undefined
+    let claimed = false
+    const claimStop = stop === undefined ? undefined : (): Child | undefined => {
+      claimed = true
+      return stop
+    }
+    const composed = this.contribute(
+      'progress',
+      activity,
+      () => {
+        const base = runningContent(activity, plan, this.summary, { includeStop: false })
+        if (base === undefined) return []
+        return stop !== undefined && !claimed ? [...base, stop] : base
+      },
+      claimStop === undefined ? undefined : { claimStop },
+    )
+    const finalChildren = claimed && stop !== undefined ? composed.filter(child => child !== stop) : composed
+    return h('message', ...finalChildren)
   }
 
   /**
@@ -644,9 +888,12 @@ class SummaryTurn implements ImTurnOutput {
    */
   private settled(activity: ImActivity, plan: SummaryPlan, hasProcessMessage = false): Element<'message'> | undefined {
     const children = finalContent(activity, plan)
-    return children === undefined
-      ? undefined
-      : h('message', ...this.contribute('settled', activity, () => children, { hasProcessMessage }))
+    if (children === undefined) return undefined
+    const composed = this.contribute('settled', activity, () => children, { hasProcessMessage })
+    if (plan.fences?.expressive === true && !readDirectives(composed as Child).preferExpressiveMode) {
+      return h('message', directive(EXPRESSIVE_DIRECTIVE), ...composed)
+    }
+    return h('message', ...composed)
   }
 
   /**
@@ -665,19 +912,20 @@ class SummaryTurn implements ImTurnOutput {
    * @param part - which state of the turn the message shows.
    * @param activity - the turn the message belongs to.
    * @param next - this renderer's own children of that state.
-   * @param options - whether a separate process message was already kept.
+   * @param options - whether a separate process message was already kept, and optional stop-control relocation.
    * @returns the children to publish.
    */
   private contribute(
     part: StreamingPart,
     activity: ImActivity,
     next: () => Child[],
-    options?: { hasProcessMessage?: boolean },
+    options?: { hasProcessMessage?: boolean; claimStop?: () => Child | undefined },
   ): Child[] {
     const message: ImStreamingMessage = {
       activity,
       part,
       ...options?.hasProcessMessage ? { hasProcessMessage: true } : {},
+      ...options?.claimStop === undefined ? {} : { claimStop: options.claimStop },
     }
     return this.compose === undefined ? next() : this.compose(message, next)
   }

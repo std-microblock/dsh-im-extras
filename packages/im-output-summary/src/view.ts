@@ -9,8 +9,9 @@
 import type { Child, Element } from '@deepseek-ai/cordis-plugin-im-core'
 import { h } from '@deepseek-ai/cordis-plugin-im-core'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { ImActivity } from '@deepseek-ai/dsh-im'
-import { segmentsOf, type TurnCards } from './cards.ts'
+import type { ImActivity, ImFenceBatch } from '@deepseek-ai/dsh-im'
+import { formatFenceSegment } from '@deepseek-ai/dsh-im'
+import { adaptLegacyTurnCards, CARD_FENCE, segmentsOf, type TurnCards } from './cards.ts'
 import type { SummaryStrings } from './locale.ts'
 
 /** Characters of an error message kept in the closing line. */
@@ -61,8 +62,16 @@ export interface SummaryPlan {
    * instead of saying only that the turn was cancelled. Absent for a turn stopped another way (`/stop`, the GUI).
    */
   stoppedBy?: { id: string; name?: string }
-  /** Cards of this turn; absent when no card service is mounted (card blocks stay code blocks). */
+  /** Generic fenced block batch of this turn (`ctx.im.fences`); absent when no fence renderers are registered. */
+  fences?: ImFenceBatch
+  /** Legacy card set of this turn; kept for callers that construct `SummaryPlan` directly without `fences`. */
   cards?: TurnCards
+}
+
+/** Resolve the active fence batch from `plan` (`plan.fences`, or an adapter over legacy `plan.cards`). */
+function fencesOf(plan: Pick<SummaryPlan, 'fences' | 'cards'>): ImFenceBatch | undefined {
+  if (plan.fences !== undefined) return plan.fences
+  return plan.cards === undefined ? undefined : adaptLegacyTurnCards(plan.cards)
 }
 
 /**
@@ -114,28 +123,55 @@ export function statusLine(activity: ImActivity, strings: SummaryStrings): strin
  * @param strings - string table providing the truncation note.
  * @returns the answer, or its prefix plus the truncation note when it exceeded `maxChars` code points.
  */
-export function boundedAnswer(activity: ImActivity, maxChars: number, strings: SummaryStrings): string {
+export function boundedAnswer(
+  activity: ImActivity,
+  maxChars: number,
+  strings: SummaryStrings,
+  fences?: ImFenceBatch,
+): string {
   const answer = answerOf(activity)
-  // Card sources are code, not reading matter: only the prose counts against the bound, and a cut never lands
-  // inside a card block.
-  const segments = segmentsOf(answer)
-  if (segments.some(segment => segment.kind === 'card')) {
-    let budget = maxChars
-    let out = ''
-    for (const segment of segments) {
-      if (segment.kind === 'card') {
-        out += `\n\`\`\`satori-tsx\n${segment.source}${segment.complete ? '\n```\n' : ''}`
-        continue
+  // Registered fenced block sources (cards, diagrams, …) are code, not reading matter: only the prose counts against
+  // the bound, and a cut never lands inside a registered fenced block.
+  if (fences !== undefined && fences.hasRenderers) {
+    const segments = fences.split(answer, { allowUnclosed: true })
+    if (segments.some(segment => segment.kind === 'fence')) {
+      let budget = maxChars
+      let out = ''
+      for (const segment of segments) {
+        if (segment.kind === 'fence') {
+          out += `\n${formatFenceSegment(segment)}${segment.complete ? '\n' : ''}`
+          continue
+        }
+        const chars = Array.from(segment.text)
+        if (chars.length <= budget) {
+          out += segment.text
+          budget -= chars.length
+          continue
+        }
+        return `${out}${chars.slice(0, budget).join('').trimEnd()}${strings.truncated}`
       }
-      const chars = Array.from(segment.text)
-      if (chars.length <= budget) {
-        out += segment.text
-        budget -= chars.length
-        continue
-      }
-      return `${out}${chars.slice(0, budget).join('').trimEnd()}${strings.truncated}`
+      return out.trim()
     }
-    return out.trim()
+  } else {
+    const segments = segmentsOf(answer)
+    if (segments.some(segment => segment.kind === 'card')) {
+      let budget = maxChars
+      let out = ''
+      for (const segment of segments) {
+        if (segment.kind === 'card') {
+          out += `\n\`\`\`satori-tsx\n${segment.source}${segment.complete ? '\n```\n' : ''}`
+          continue
+        }
+        const chars = Array.from(segment.text)
+        if (chars.length <= budget) {
+          out += segment.text
+          budget -= chars.length
+          continue
+        }
+        return `${out}${chars.slice(0, budget).join('').trimEnd()}${strings.truncated}`
+      }
+      return out.trim()
+    }
   }
   const chars = Array.from(answer)
   if (chars.length <= maxChars) return answer
@@ -143,36 +179,35 @@ export function boundedAnswer(activity: ImActivity, maxChars: number, strings: S
 }
 
 /**
- * The answer as message children: markdown, with each ```` ```satori-tsx ```` block replaced by its card when the turn
- * has a card service. Without one the answer is a single markdown element.
+ * The answer as message children: markdown, with each registered fenced block replaced by its renderer's output.
+ * Without registered fence renderers the answer stays a single markdown element.
  * @param answer - the bounded answer.
- * @param plan - the turn's plan (its cards).
+ * @param plan - the turn's plan (its fence batch).
  * @returns the children.
  */
 export function answerBody(answer: string, plan: SummaryPlan): Child[] {
-  const cards = plan.cards
-  if (cards === undefined) return [h.markdown(answer)]
-  const segments = segmentsOf(answer)
-  if (!segments.some(segment => segment.kind === 'card')) return [h.markdown(answer)]
-  return segments.flatMap((segment): Child[] => segment.kind === 'markdown'
-    ? [h.markdown(segment.text)]
-    : cards.render(segment.index, segment.source, segment.complete))
+  const fences = fencesOf(plan)
+  if (fences === undefined) return [h.markdown(answer)]
+  return fences.render(answer, { allowUnclosed: true })
 }
 
 /**
- * The settled answer with every card replaced by its slot placeholder (what the card service stores to republish).
+ * The settled answer with blocks of `targetLang` replaced by their slot placeholders (for post-send `adopt`).
  * @param answer - the bounded answer the message was built from.
  * @param plan - the turn's plan.
  * @param footer - the footer line of the message.
- * @returns the slotted children, or `undefined` when the answer holds no card.
+ * @param targetLang - canonical fence language whose blocks emit slot placeholders (defaults to `satori-tsx`).
+ * @returns the slotted children, or `undefined` when no block requires adoption.
  */
-export function slottedContent(answer: string, plan: SummaryPlan, footer: Child[]): Child[] | undefined {
-  const cards = plan.cards
-  if (cards === undefined || cards.count === 0) return undefined
-  const children = segmentsOf(answer).flatMap((segment): Child[] => segment.kind === 'markdown'
-    ? [h.markdown(segment.text)]
-    : [cards.slot(segment.index)])
-  return [...children, h('small', ...footer)]
+export function slottedContent(
+  answer: string,
+  plan: SummaryPlan,
+  footer: Child[],
+  targetLang = CARD_FENCE,
+): Child[] | undefined {
+  const fences = fencesOf(plan)
+  if (fences === undefined || fences.adoptCount === 0) return undefined
+  return [...fences.slotted(answer, targetLang, { allowUnclosed: true }), h('small', ...footer)]
 }
 
 /**
@@ -271,8 +306,9 @@ export function runningContent(
   activity: ImActivity,
   plan: SummaryPlan,
   summary?: string,
+  options?: { includeStop?: boolean },
 ): Child[] | undefined {
-  const answer = boundedAnswer(activity, plan.maxChars, plan.strings)
+  const answer = boundedAnswer(activity, plan.maxChars, plan.strings, fencesOf(plan))
   if (!plan.editing) return answer ? answerBody(answer, plan) : undefined
   const children: Child[] = [h('small', h.text(statusLine(activity, plan.strings)))]
   // A summary replaces the answer so far: the turn's intermediate narration is what the summary condenses. Cards are
@@ -281,7 +317,7 @@ export function runningContent(
   else if (answer) children.push(...answerBody(answer, plan))
   // Never in an append-only or final-only stream: the control would repeat in every appended suffix and could not be
   // taken back again, which is why `editing` is the condition.
-  if (plan.showStop) children.push(stopButton(plan))
+  if (plan.showStop && options?.includeStop !== false) children.push(stopButton(plan))
   return children
 }
 
@@ -292,7 +328,7 @@ export function runningContent(
  * @returns the settled message's children, or `undefined` to leave the stream's last state in place.
  */
 export function finalContent(activity: ImActivity, plan: SummaryPlan): Child[] | undefined {
-  const answer = boundedAnswer(activity, plan.maxChars, plan.strings)
+  const answer = boundedAnswer(activity, plan.maxChars, plan.strings, fencesOf(plan))
   if (answer) {
     // A failed turn's text is what it managed to say before it broke: mark it, so nobody reads half an answer — or a
     // line of the model's own narration — as the conclusion.

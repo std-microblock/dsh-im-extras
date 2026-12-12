@@ -10,7 +10,8 @@ import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {
-  CapabilityProvider, ImSessionAuth, RequestCapabilitiesInput, RequestCapabilitiesResult,
+  CapabilityProvider, GrantCapabilityInput, GrantCapabilityResult, ImSessionAuth,
+  RequestCapabilitiesInput, RequestCapabilitiesResult,
   SessionAclView, SessionAuthConfig, SessionGrantRecord,
 } from './api.ts'
 import { Config } from './config.ts'
@@ -72,6 +73,14 @@ export class ImSessionAuthService extends Service implements ImSessionAuth {
 
   grantFor(sessionId: string, capabilityId: string): SessionGrantRecord | undefined {
     return this.host.grantFor(sessionId, capabilityId)
+  }
+
+  hasActiveGrant(agent: { readonly session: { readonly id: string } } | undefined, capabilityId: string): boolean {
+    return this.host.hasActiveGrant(agent, capabilityId)
+  }
+
+  grantCapability(input: GrantCapabilityInput): Promise<GrantCapabilityResult> {
+    return this.host.grantCapability(input)
   }
 
   requestCapabilities(request: RequestCapabilitiesInput): Promise<RequestCapabilitiesResult> {

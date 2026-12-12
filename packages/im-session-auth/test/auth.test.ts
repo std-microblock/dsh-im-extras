@@ -584,3 +584,190 @@ test('requestCapabilities silently auto-grants when requester already has valid 
 
   await host.dispose()
 })
+
+test('provider.authorize rejects strangers before exclusivity, ownerOnly forbids collaborator delegation, and grantCapability works', async () => {
+  const h = fakeHarness()
+  h.sessions.set('im-task-1', {
+    sessionId: 'im-task-1',
+    key: 'task:1',
+    owner: 'dispatch',
+    parent: 'im-disp',
+    bindings: [{ chat: CHAT, writable: true, home: true }],
+    subagents: ['sub-1'],
+  })
+
+  const host = new SessionAuthHost(h.ctx, h.im, { refusalThrottleMs: 15_000, inlineCards: false })
+  await host.open()
+
+  host.registerProvider({
+    id: 'owner-elevate',
+    title: '主人提权',
+    description: '仅主人可用',
+    ownerOnly: true,
+    authorize: (actor) => actor.id === 'ou_owner' ? { ok: true } : { ok: false, error: '仅主人可操作' },
+    acquire: () => ({ status: 'granted', message: '提权成功' }),
+  })
+
+  // Stranger clicking auth:grant or auth:decline MUST be rejected BEFORE claiming exclusivity.
+  const grantDenied = h.cardActions.get('auth:grant')!({
+    cardId: 'card_elev',
+    session: 'im-task-1',
+    chat: CHAT,
+    user: { id: 'ou_stranger', name: '路人' },
+    preview: false,
+    payload: { capabilities: ['owner-elevate'] },
+  }) as any
+  assert.equal(grantDenied.ok, false)
+  assert.equal(grantDenied.error, '仅主人可操作')
+  assert.equal(host.isExclusive('im-task-1'), false, 'rejected clicker must not claim exclusivity')
+
+  const declineDenied = h.cardActions.get('auth:decline')!({
+    cardId: 'card_elev',
+    session: 'im-task-1',
+    chat: CHAT,
+    user: { id: 'ou_stranger', name: '路人' },
+    preview: false,
+    payload: { capabilities: ['owner-elevate'] },
+  }) as any
+  assert.equal(declineDenied.ok, false)
+  assert.equal(host.isExclusive('im-task-1'), false)
+
+  // Programmatic grantCapability also rejects non-owner.
+  const progDenied = await host.grantCapability({
+    sessionId: 'im-task-1',
+    capabilityId: 'owner-elevate',
+    grantor: { id: 'ou_stranger', name: '路人' },
+    chat: CHAT,
+  })
+  assert.equal(progDenied.ok, false)
+  assert.equal(host.isExclusive('im-task-1'), false)
+
+  // Seed an existing collaborator before ownerOnly grant to confirm ownerOnly strips non-owner collaborators.
+  const execAs = (sessionId: string) => ({ agent: { session: { id: sessionId } }, callId: 'c1', signal: new AbortController().signal })
+  await h.emit('session/event', { id: 'im-task-1' }, { type: 'user/message', data: { source: { kind: 'im' } } })
+  await h.emit('im/activity', {
+    session: { sessionId: 'im-task-1' }, turn: 1, trigger: { sender: { id: 'ou_owner', name: '主人', self: false } },
+  }, 'start')
+  const grantTool = h.tools.get('grant_session_access')!
+  const beforeShare = await grantTool.def.execute({ users: [{ id: 'ou_collab', name: '协作者' }] }, execAs('im-task-1'))
+  assert.deepEqual(beforeShare.allowedUsers.map((u: any) => u.id), ['ou_owner', 'ou_collab'])
+
+  // Owner programmatic grant activates ownerOnly exclusivity, strips collaborators, and wakes via steer.
+  const progOk = await host.grantCapability({
+    sessionId: 'im-task-1',
+    capabilityId: 'owner-elevate',
+    grantor: { id: 'ou_owner', name: '主人' },
+    chat: CHAT,
+    reason: '查看本机文件',
+    notify: 'steer',
+  })
+  assert.equal(progOk.ok, true)
+  assert.equal(host.isExclusive('im-task-1'), true)
+  assert.equal(host.canInteract('im-task-1', 'ou_owner'), true)
+  assert.equal(host.canInteract('im-task-1', 'ou_collab'), false, 'ownerOnly strips prior collaborators')
+  assert.equal(host.canInteract('im-task-1', 'ou_stranger'), false)
+  assert.equal(host.hasActiveGrant({ session: { id: 'im-task-1' } }, 'owner-elevate'), true)
+  assert.equal(host.hasActiveGrant({ session: { id: 'sub-1' } }, 'owner-elevate'), true)
+  assert.equal(h.deliveries.at(-1)?.delivery.mode, 'steer')
+
+  // Attempting to share session via grant_session_access is now refused.
+  const shareRefused = await grantTool.def.execute({ users: [{ id: 'ou_collab', name: '协作者' }] }, execAs('im-task-1'))
+  assert.equal(shareRefused.status, 'error')
+  assert.equal(shareRefused.code, 'access')
+
+  // Prompt respects inlineCards: false and reflects ownerOnly lock.
+  const promptText = host.prompt({ session: { id: 'im-task-1' } } as any)
+  assert.doesNotMatch(promptText, /<AuthRequest/)
+  assert.match(promptText, /仅限本人交互/)
+
+  // operatorUnlock tags grant with meta.operatorUnlocked = true.
+  assert.equal(await host.operatorUnlock('im-task-1'), true)
+  assert.equal(host.grantFor('im-task-1', 'owner-elevate')?.meta?.operatorUnlocked, true)
+  assert.equal(host.isExclusive('im-task-1'), false)
+
+  await host.dispose()
+})
+
+test('threadless chat slash commands: idle exclusive task does not block /help /status /clear /new /stop for others', async () => {
+  const h = fakeHarness()
+  const QQ_GROUP = 'qq:102077747|group:G1'
+  h.sessions.set('im-router', {
+    sessionId: 'im-router',
+    key: 'router:G1',
+    owner: 'dispatch',
+    bindings: [{ chat: QQ_GROUP, writable: true, home: true }],
+  })
+  h.sessions.set('im-task-1', {
+    sessionId: 'im-task-1',
+    key: 'task:1',
+    owner: 'dispatch',
+    parent: 'im-router',
+    bindings: [{ chat: QQ_GROUP, writable: true, home: true }],
+  })
+
+  let taskStatus: 'running' | 'idle' = 'idle'
+  const origGet = h.ctx.get
+  h.ctx.get = (name: string) => name === 'agents'
+    ? { get: (id: string) => id === 'im-task-1' ? { status: taskStatus } : undefined }
+    : origGet(name)
+
+  const host = new SessionAuthHost(h.ctx, h.im, { refusalThrottleMs: 0 })
+  await host.open()
+  host.registerProvider({
+    id: 'owner-elevate',
+    title: '主人提权',
+    description: '仅主人可用',
+    ownerOnly: true,
+    acquire: () => ({ status: 'granted' }),
+  })
+  await host.grantCapability({
+    sessionId: 'im-task-1',
+    capabilityId: 'owner-elevate',
+    grantor: { id: 'ou_owner', name: '主人' },
+    chat: QQ_GROUP,
+  })
+
+  let downstreamHits = 0
+  h.ctx.on('im/message', async () => {
+    downstreamHits++
+    return { kind: 'handled', by: 'session-commands' }
+  }, { prepend: true })
+  h.ctx.on('im/message', (ev: any, next: any) => host.handleCommandMessage(ev, next), { prepend: true })
+
+  const runCmd = async (name: string, senderId: string) => {
+    const replies: any[] = []
+    const outcome = await h.runWaterfall('im/message', {
+      message: {
+        key: `qq:102077747|m_${name}_${senderId}_${Math.random()}`,
+        chat: { key: QQ_GROUP },
+        sender: { id: senderId, name: senderId, self: false },
+        addressed: true,
+        command: { name, rawInput: '' },
+      },
+      reply: async (content: any) => { replies.push(content) },
+    })
+    return { outcome, replies }
+  }
+
+  // Idle exclusive task in a threadless group does not block /status, /help, /clear, /new, or /stop.
+  for (const cmd of ['help', 'status', 'clear', 'new', 'stop']) {
+    const r = await runCmd(cmd, 'ou_stranger')
+    assert.equal(r.outcome.by, 'session-commands', `/${cmd} should pass when exclusive task is idle`)
+  }
+  assert.equal(downstreamHits, 5)
+
+  // When the exclusive task IS running, /stop by a stranger is blocked, while /status still passes.
+  taskStatus = 'running'
+  const stopBlocked = await runCmd('stop', 'ou_stranger')
+  assert.equal(stopBlocked.outcome.by, 'im-session-auth')
+  assert.equal(stopBlocked.replies.length, 1)
+
+  const statusStillAllowed = await runCmd('status', 'ou_stranger')
+  assert.equal(statusStillAllowed.outcome.by, 'session-commands')
+
+  // Owner can still /stop their own running exclusive task.
+  const ownerStop = await runCmd('stop', 'ou_owner')
+  assert.equal(ownerStop.outcome.by, 'session-commands')
+
+  await host.dispose()
+})

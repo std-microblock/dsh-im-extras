@@ -113,6 +113,13 @@ export interface AutoGrantedCapability {
   grantor: SessionUser
 }
 
+/** Context handed to {@link CapabilityProvider.authorize} before claiming exclusivity or running acquire/decline. */
+export interface CapabilityAuthorizeContext {
+  sessionId: SessionId
+  chat?: ImChatKey
+  action: 'grant' | 'decline'
+}
+
 /** Extension interface implemented by capability plugins (credentials, approvals, resource leases, etc.). */
 export interface CapabilityProvider {
   readonly id: string
@@ -126,6 +133,16 @@ export interface CapabilityProvider {
   readonly execEnv?: CapabilityExecEnv
   /** Optional global tools gated to sessions holding an `'active'` grant of this capability. */
   readonly tools?: readonly ToolDefinition[]
+  /**
+   * When `true`, an active grant of this capability locks the session exclusively to its owner (grantor)
+   * and forbids sharing the session with collaborators via `grant_session_access`.
+   */
+  readonly ownerOnly?: boolean
+  /**
+   * Optional host-side gate checked BEFORE claiming session exclusivity or running `acquire` / decline.
+   * Return `{ ok: false, error }` to reject unauthorized clickers without mutating session ACL or card state.
+   */
+  authorize?(actor: SessionUser, context: CapabilityAuthorizeContext): { ok: true } | { ok: false; error: string }
   /** Acquire or initiate acquisition of this capability for a session on behalf of `grantor`. */
   acquire(context: CapabilityAcquireContext): AcquireOutcome | Promise<AcquireOutcome>
   /**
@@ -147,7 +164,31 @@ export interface CapabilityProvider {
 export interface SessionAuthConfig {
   /** Throttle window in milliseconds for refusal notices on repeated unauthorized `@bot` pings. */
   refusalThrottleMs: number
+  /** Whether task prompts advertise inline `satori-tsx` `<AuthRequest />` blocks (default true; disable when `workerOutput: none`). */
+  inlineCards?: boolean
 }
+
+/** Input to {@link ImSessionAuth.grantCapability} for programmatic host-verified capability grants. */
+export interface GrantCapabilityInput {
+  sessionId: string
+  capabilityId: string
+  grantor: SessionUser
+  chat?: ImChatKey
+  reason?: string
+  /** Optional notice delivered to the session after granting (default `'none'`). */
+  notify?: 'steer' | 'inject' | 'none'
+  /** Optional custom text for the wakeup notice when `notify !== 'none'`. */
+  notifyText?: string
+  /** Optional IM message key whose stored message becomes the wakeup trigger. */
+  messageKey?: ImMessageKey
+  /** Optional extra metadata merged onto the persisted grant record. */
+  meta?: Record<string, unknown>
+}
+
+/** Outcome of {@link ImSessionAuth.grantCapability}. */
+export type GrantCapabilityResult =
+  | { ok: true; alreadyActive?: true; grant: SessionGrantRecord }
+  | { ok: false; error: string }
 
 /** Input to {@link ImSessionAuth.requestCapabilities} for proactively posting an `<AuthRequest />` card. */
 export interface RequestCapabilitiesInput {
@@ -181,6 +222,8 @@ export interface ImSessionAuth {
   aclOf(sessionId: string): SessionAclView | undefined
   listAcls(): SessionAclView[]
   grantFor(sessionId: string, capabilityId: string): SessionGrantRecord | undefined
+  hasActiveGrant(agent: { readonly session: { readonly id: string } } | undefined, capabilityId: string): boolean
+  grantCapability(input: GrantCapabilityInput): Promise<GrantCapabilityResult>
   requestCapabilities(request: RequestCapabilitiesInput): Promise<RequestCapabilitiesResult>
   revokeUserCapability(capabilityId: string, userId: string, reason: string): Promise<number>
   notifyUserReauthenticated(capabilityId: string, userId: string): Promise<number>

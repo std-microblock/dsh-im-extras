@@ -1285,10 +1285,12 @@ export class DispatchHost {
       throw new ImError('access', `This session has no task #${id}.`)
     }
     const messages = refs.map(ref => this.lookup(this.chatOf(role.record, ref.chat), ref.message))
+    const trigger = this.activeTriggerOf(role.record.sessionId)
     const auth = this.auth?.()
     if (auth !== undefined) {
+      const triggerBlocked = trigger !== undefined && !auth.canInteract(owned.session, trigger.sender?.id ?? '')
       const blocked = messages.find(msg => !auth.canInteract(owned.session, msg.sender?.id ?? ''))
-      if (blocked !== undefined) {
+      if (triggerBlocked || blocked !== undefined) {
         const owner = auth.aclOf(owned.session)?.owner
         const ownerLabel = owner?.name ? `${owner.name} (${owner.id})` : (owner?.id ?? 'its exclusive owner')
         throw new ImError('access', `Task #${id} is exclusive to ${ownerLabel}; start a new task with create_task instead.`)
@@ -1329,7 +1331,7 @@ export class DispatchHost {
     }
     const trigger = this.activeTriggerOf(role.record.sessionId)
     const auth = this.auth?.()
-    if (auth !== undefined && trigger !== undefined && !auth.canInteract(task.session, trigger.sender?.id ?? '')) {
+    if (auth !== undefined && auth.isExclusive(task.session) && (trigger === undefined || !auth.canInteract(task.session, trigger.sender?.id ?? ''))) {
       const owner = auth.aclOf(task.session)?.owner
       const ownerLabel = owner?.name ? `${owner.name} (${owner.id})` : (owner?.id ?? 'its exclusive owner')
       throw new ImError('access', `Task #${id} is exclusive to ${ownerLabel}; start a new task with create_task instead.`)

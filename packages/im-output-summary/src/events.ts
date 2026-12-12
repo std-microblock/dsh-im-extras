@@ -16,6 +16,7 @@
  */
 import type { Child } from '@deepseek-ai/cordis-plugin-im-core'
 import type { ImActivity } from '@deepseek-ai/dsh-im'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 
 /** Which state of a turn the message shows. */
 export type StreamingPart =
@@ -39,6 +40,12 @@ export interface ImStreamingMessage {
    * message in the chat, so contributions that belong once per turn are not repeated.
    */
   hasProcessMessage?: boolean
+  /**
+   * On `progress` when the stream is editable and `showStop` is on: call to take ownership of the renderer's stop
+   * control element so a contributing plugin can place it inside its own container (e.g. a collapsible panel). When
+   * claimed, the renderer omits the top-level stop button; when unclaimed, it stays in its default top-level spot.
+   */
+  claimStop?: () => Child | undefined
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -51,5 +58,13 @@ declare module '@deepseek-ai/cordis' {
      * @mode waterfall
      */
     'im/streaming-message'(message: ImStreamingMessage, next: () => Child[]): Child[]
+    /**
+     * Request an immediate redraw of a session's streamed progress card (or its latest collapsed `process` card)
+     * when external state contributed via `im/streaming-message` changes (e.g. background jobs, subagents, todos).
+     *
+     * @param sessionId - hosted session whose streamed card should refresh.
+     * @mode emit
+     */
+    'im/streaming-refresh'(sessionId: SessionId): void
   }
 }

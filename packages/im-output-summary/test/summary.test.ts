@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { h, type Element, type Fragment, type MessageHandle, type MessageStream, type SendResult } from '@deepseek-ai/cordis-plugin-im-core'
-import type { ImActivity, ImOutputIO, ImSegment } from '@deepseek-ai/dsh-im'
+import { h, readDirectives, type Child, type Element, type Fragment, type MessageHandle, type MessageStream, type SendResult } from '@deepseek-ai/cordis-plugin-im-core'
+import { ImFenceRegistry, type ImActivity, type ImFenceSession, type ImOutputIO, type ImSegment } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { apply as applySummary } from '../src/index.ts'
 import type { SummaryConfig } from '../src/config.ts'
@@ -850,4 +850,160 @@ test('applySummary unsilences on external user/message events only and no_output
   assert.equal(sent.length, 1)
   assert.match(textOf(sent[0]), /外部消息回复/)
   assert.doesNotMatch(textOf(sent[0]), /静默前/)
+})
+
+test('a streaming-message contributor can claim the stop control and relocate it inside a details panel', async () => {
+  // Claim before next()
+  const before = new SummaryRenderer(config(), undefined, undefined, undefined, (message, next) => {
+    const stop = message.claimStop?.()
+    const rest = next()
+    if (message.hasProcessMessage) return rest
+    return [...rest, h('details', h('summary', h.text('面板')), ...(stop ? [stop] : []))]
+  })
+  const s1 = sink()
+  before.begin(activity([]), s1.io)
+  await settled()
+  const root1 = s1.streams[0]!.updates[0]!
+  assert.equal(root1.children.some(c => c.type === 'fallback' || c.type === 'button'), false)
+  const details1 = root1.children.find(c => c.type === 'details')!
+  assert.ok(details1)
+  assert.equal(nodesOf(details1).some(n => n.type === 'button' && n.attrs.id === `${STOP_BUTTON_PREFIX}${SESSION}`), true)
+
+  // Claim after next()
+  const after = new SummaryRenderer(config(), undefined, undefined, undefined, (message, next) => {
+    const rest = next()
+    const stop = message.claimStop?.()
+    if (message.hasProcessMessage) return rest
+    return [...rest, h('details', h('summary', h.text('面板')), ...(stop ? [stop] : []))]
+  })
+  const s2 = sink()
+  after.begin(activity([]), s2.io)
+  await settled()
+  const root2 = s2.streams[0]!.updates[0]!
+  assert.equal(root2.children.some(c => c.type === 'fallback' || c.type === 'button'), false)
+  const details2 = root2.children.find(c => c.type === 'details')!
+  assert.equal(nodesOf(details2).some(n => n.type === 'button' && n.attrs.id === `${STOP_BUTTON_PREFIX}${SESSION}`), true)
+})
+
+test('refresh redraws a running card immediately and updates a settled process card in place when content changes', async () => {
+  let jobState = '后台任务运行中'
+  const edited: { chat: string; content: Node }[] = []
+  const renderer = new SummaryRenderer(
+    config(),
+    undefined,
+    undefined,
+    undefined,
+    (message, next) => message.hasProcessMessage ? next() : [...next(), h('small', h.text(jobState))],
+    undefined,
+    undefined,
+    async (chat, _handle, content) => {
+      edited.push({ chat, content: content as unknown as Node })
+    },
+  )
+  const s = sink()
+  const turn = renderer.begin(activity([]), s.io)
+  await settled()
+  assert.equal(s.streams[0]!.updates.length, 1)
+  assert.match(textOf(s.streams[0]!.updates[0]), /后台任务运行中/)
+
+  jobState = '后台任务 2 个运行中'
+  assert.equal(renderer.refresh(SESSION), true)
+  await settled()
+  assert.equal(s.streams[0]!.updates.length, 2)
+  assert.match(textOf(s.streams[0]!.updates[1]), /后台任务 2 个运行中/)
+
+  // End the turn so it collapses to a process card.
+  await turn.end(activity([tool('bash'), text('已启动后台任务')], 'done'))
+  assert.match(textOf(s.streams[0]!.closedWith), /后台任务 2 个运行中/)
+
+  // Unchanged state does not trigger an edit.
+  assert.equal(renderer.refresh(SESSION), true)
+  await new Promise(resolve => { setTimeout(resolve, 400) })
+  assert.equal(edited.length, 0)
+
+  // Changed state edits the collapsed process card in place.
+  jobState = '后台任务已停止'
+  assert.equal(renderer.refresh(SESSION), true)
+  await new Promise(resolve => { setTimeout(resolve, 400) })
+  assert.equal(edited.length, 1)
+  assert.match(textOf(edited[0]!.content), /后台任务已停止/)
+
+  renderer.dispose()
+})
+
+test('streamed summary consumes generic ctx.im.fences across multiple fence languages (stateless mermaid + stateful satori-tsx)', async () => {
+  const registry = new ImFenceRegistry()
+  const adopted: { handle: MessageHandle; slotted: Node }[] = []
+  const disposed: (boolean | undefined)[] = []
+
+  registry.register({
+    lang: 'mermaid',
+    pending: (_ctx, state) => [h('small', h.text(state === 'writing' ? '[writing-mermaid]' : '[rendering-mermaid]'))],
+    render: async source => [h('img', { src: `data:image/svg+xml,${encodeURIComponent(source)}` })],
+  })
+  registry.register({
+    lang: 'satori-tsx',
+    expressive: true,
+    open: (): ImFenceSession => {
+      let count = 0
+      return {
+        get adoptCount() { return count },
+        render(_index, _source, complete) {
+          if (!complete) return [h('small', h.text('[writing-card]'))]
+          count = 1
+          return [h('button', { type: 'action', id: 'card:btn' }, '确认')]
+        },
+        slot: index => h('text', { content: `[card-slot:${index}]` }),
+        settle: async () => {},
+        adopt: async (handle, slotted) => { adopted.push({ handle, slotted: slotted as unknown as Node }) },
+        dispose: opts => { disposed.push(opts?.adopted) },
+      }
+    },
+  })
+
+  const renderer = new SummaryRenderer(
+    config(),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => registry,
+  )
+  const s = sink()
+  const turn = renderer.begin(activity([]), s.io)
+  await settled()
+
+  // Mid-stream: unclosed mermaid block shows writing placeholder.
+  turn.update(activity([text('流程图如下：\n```mermaid\ngraph TD')]), 'delta')
+  await settled()
+  assert.match(textOf(s.streams[0]!.updates.at(-1)), /\[writing-mermaid\]/)
+
+  // Complete answer with BOTH mermaid and satori-tsx blocks.
+  const full = [
+    '流程图如下：',
+    '```mermaid',
+    'graph TD; A-->B',
+    '```',
+    '是否继续？',
+    '```satori-tsx',
+    'export default <PromptChoices options={["确认"]} />',
+    '```',
+  ].join('\n')
+  await turn.end(activity([text(full)], 'done'))
+
+  const closed = s.streams[0]!.closedWith!
+  assert.equal(readDirectives(closed as unknown as Child).preferExpressiveMode, true)
+  const closedNodes = nodesOf(closed)
+  assert.equal(closedNodes.some(n => n.type === 'img' && String(n.attrs.src).includes('graph%20TD')), true)
+  assert.equal(closedNodes.some(n => n.type === 'button' && n.attrs.id === 'card:btn'), true)
+
+  // Adopted slotted template keeps mermaid <img> inline and replaces satori-tsx with its slot placeholder.
+  assert.equal(adopted.length, 1)
+  const slottedNodes = nodesOf(adopted[0]!.slotted)
+  assert.equal(slottedNodes.some(n => n.type === 'img' && String(n.attrs.src).includes('graph%20TD')), true)
+  assert.match(textOf(adopted[0]!.slotted), /\[card-slot:0\]/)
+  assert.deepEqual(disposed, [true])
 })
