@@ -1,0 +1,299 @@
+/**
+ * Structural interfaces for the harness and sibling extras services read by `dsh-im-self-notify`.
+ *
+ * @module dsh-im-self-notify/types
+ */
+
+export interface Logger {
+  info(format: string, ...args: unknown[]): void
+  warn(format: string, ...args: unknown[]): void
+  error(format: string, ...args: unknown[]): void
+}
+
+export interface ChatRefLike {
+  id: string
+  type: string
+}
+
+export interface ImChatLike {
+  key: string
+  bot?: string
+  ref: ChatRefLike
+  source: string
+}
+
+export interface ImMessageLike {
+  key: string
+  seq?: number
+  chat: { key: string; ref?: ChatRefLike }
+  thread?: { id: string; root?: string }
+  sender?: { id: string; name?: string; self?: boolean }
+}
+
+export interface ImStoredMessage extends ImMessageLike {
+  quote?: { key: string; sender?: { id: string; name?: string; isBot?: boolean; self?: boolean }; text?: string }
+}
+
+export interface ImBindingLike {
+  chat: string
+  writable: boolean
+  home?: boolean
+  thread?: string
+}
+
+export interface ImCompositionLike {
+  agentPreset: string
+  cwd: string
+  provider: string
+  model: string
+  restrict?: { allow?: string[]; deny?: string[] }
+}
+
+export interface ImSessionRecordLike {
+  sessionId: string
+  key: string
+  owner: string
+  bindings: readonly ImBindingLike[]
+  parent?: string
+  output?: string
+  meta?: Record<string, unknown>
+}
+
+export interface ImHostedRecord extends ImSessionRecordLike {
+  composition: ImCompositionLike
+}
+
+export interface ImSessionSpecLike {
+  key: string
+  owner: string
+  composition: ImCompositionLike
+  bindings: ImBindingLike[]
+  output?: string
+  parent?: string
+  meta?: Record<string, unknown>
+}
+
+export type ContentBlockLike = { type: string } & Record<string, unknown>
+
+export interface ImDeliveryLike {
+  id: string
+  mode: 'steer' | 'followup' | 'inject'
+  content: readonly ContentBlockLike[] | readonly ImStoredMessage[]
+  trigger?: ImStoredMessage
+  media?: boolean
+  header?: string
+}
+
+export interface ImSendOptionsLike {
+  session?: string
+  quote?: string
+  thread?: string | true
+  operationId?: string
+  signal?: AbortSignal
+}
+
+export interface ImSendResultLike {
+  status: 'confirmed' | 'failed' | 'uncertain' | 'partial'
+  handle?: unknown
+  message?: ImStoredMessage
+  error?: string
+}
+
+export interface ImHistoryLike {
+  after(chat: string, seq: number, limit: number, keep?: (message: ImStoredMessage) => boolean): ImStoredMessage[]
+  before(chat: string, seq: number, limit: number, keep?: (message: ImStoredMessage) => boolean): ImStoredMessage[]
+  get(key: string): ImStoredMessage | undefined
+}
+
+export interface BotLike {
+  supports?(key: string, target?: { chat: ChatRefLike; thread?: string }): boolean
+}
+
+export interface ImSessionsLike {
+  of?(sessionId: string): ImSessionRecordLike | undefined
+  trigger?(sessionId: string): ImStoredMessage | undefined
+  get?(keyOrId: string): ImHostedRecord | undefined
+  list?(filter?: { owner?: string; chat?: string; parent?: string }): ImHostedRecord[]
+  ensure?(spec: ImSessionSpecLike): Promise<ImHostedRecord>
+  bind?(target: string, bindings: ImBindingLike[]): Promise<unknown>
+  deliver?(target: string, delivery: ImDeliveryLike): Promise<void>
+  agent?(target: string): Promise<unknown>
+}
+
+export interface ImService {
+  send(chat: string, content: unknown, options?: ImSendOptionsLike): Promise<ImSendResultLike>
+  bot(chat: string): BotLike
+  chat?(chat: string): ImChatLike | undefined
+  readonly history?: ImHistoryLike
+  readMessage?(chat: string, id: string, signal?: AbortSignal): Promise<ImStoredMessage>
+  status?(): {
+    bots?: readonly { id: string; platform?: string }[]
+    sources?: readonly { id: string; bot?: string; chats?: readonly string[]; writable?: boolean }[]
+  }
+  readonly store?: {
+    touchChat?(chat: ImChatLike): Promise<void>
+  }
+  readonly sessions: ImSessionsLike
+}
+
+export interface ImTaskLike {
+  id: number
+  title: string
+  session: string
+  owner: string
+  chat: string
+  meta?: Record<string, unknown>
+}
+
+export interface ImTaskStartLike {
+  owner: string
+  title: string
+  brief?: string
+  messages?: readonly ImStoredMessage[]
+  extraContent?: readonly ContentBlockLike[]
+  deliveryMode?: 'steer' | 'followup' | 'inject'
+  worker?: ImCompositionLike
+  output?: string
+  placement?: { bindings: ImBindingLike[]; trigger?: ImStoredMessage }
+  id?: string
+  meta?: Record<string, unknown>
+  signal?: AbortSignal
+}
+
+export interface ImTasksLike {
+  start(request: ImTaskStartLike): Promise<ImTaskLike>
+  of(session: string): ImTaskLike | undefined
+  describe?(worker: string, profile: { followThread?: boolean }): Promise<ImTaskLike>
+  relocate?(worker: string, bindings: ImBindingLike[]): Promise<ImTaskLike>
+}
+
+export interface PublishedCardLike {
+  id: string
+  status: 'confirmed' | 'failed' | 'uncertain' | 'partial'
+  message?: string
+  seq?: number
+  thread?: string
+  error?: string
+}
+
+export interface ImCardsLike {
+  publishInline?(request: {
+    source: string
+    props?: unknown
+    session: string
+    chat: string
+    quote?: string
+    thread?: string | true
+    operationId?: string
+    requester?: { id: string; name?: string }
+    grant?: boolean
+    typecheck?: boolean
+    rehearse?: boolean
+    useSessionFiles?: boolean
+  }): Promise<PublishedCardLike>
+  publishFile?(request: {
+    path: string
+    props?: unknown
+    session: string
+    chat: string
+    quote?: string
+    thread?: string | true
+    operationId?: string
+    requester?: { id: string; name?: string }
+    grant?: boolean
+    typecheck?: boolean
+  }): Promise<PublishedCardLike>
+}
+
+export interface DispatchServiceLike {
+  readonly config?: {
+    readonly worker?: {
+      readonly agentPreset: string
+      readonly provider: string
+      readonly model: string
+      readonly cwd: string
+    }
+    readonly workerOutput?: string
+    readonly tools?: {
+      readonly main?: readonly string[]
+      readonly worker?: readonly string[]
+    }
+  }
+  chats?(): Promise<readonly { chat: string; name?: string; type?: string }[]>
+  prompt?(role: 'router' | 'worker', text: string | (() => string)): () => void
+}
+
+export interface RecordSchemaLike<V> {
+  parse(value: unknown): V
+}
+
+export interface DomainSpecLike {
+  readonly name: string
+  readonly version: number
+  readonly global?: { readonly schema: RecordSchemaLike<unknown>; readonly initial: unknown }
+  readonly tables: Readonly<Record<string, { readonly valueSchema: RecordSchemaLike<unknown> }>>
+}
+
+export interface KvTableLike<V> {
+  get(key: string): V | undefined
+  entries(): IterableIterator<[string, V]>
+  readonly size: number
+  put(key: string, value: V): Promise<void>
+  delete(key: string): Promise<boolean>
+}
+
+export interface DomainLike {
+  readonly global: { get(): unknown; set(value: unknown): Promise<void> }
+  table(name: string): KvTableLike<unknown>
+  close(): Promise<void>
+}
+
+export interface StorageDomainLike {
+  open(spec: DomainSpecLike): Promise<DomainLike>
+}
+
+export interface AgentLike {
+  session: { id: string }
+}
+
+export interface ToolRunContextLike {
+  readonly callId: string
+  readonly agent?: AgentLike
+  readonly signal: AbortSignal
+}
+
+export type JsonSchemaLike = Record<string, unknown>
+
+export interface ToolDefinitionLike {
+  readonly name: string
+  readonly description: string
+  readonly parameters: JsonSchemaLike
+  readonly output: {
+    readonly schema: JsonSchemaLike
+    render(args: unknown, value: unknown): ContentBlockLike[]
+  }
+  execute(args: unknown, exec: ToolRunContextLike): Promise<unknown>
+  isConcurrencySafe?(args: unknown): boolean
+}
+
+export interface ToolsLike {
+  register(definition: ToolDefinitionLike): () => void
+}
+
+/** Return the home writable binding of a hosted session record. */
+export function homeBinding(session: { bindings: readonly ImBindingLike[] }): ImBindingLike | undefined {
+  const writable = session.bindings.filter(binding => binding.writable)
+  return writable.find(binding => binding.home === true) ?? writable[0]
+}
+
+/** Extract the platform id from a `${botId}|${platformId}` global key. */
+export function platformId(key: string): string {
+  const at = key.indexOf('|')
+  return at < 0 ? key : key.slice(at + 1)
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'im/stored'(message: ImStoredMessage): void
+  }
+}

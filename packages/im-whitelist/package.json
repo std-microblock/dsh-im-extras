@@ -1,0 +1,61 @@
+{
+  "name": "dsh-im-whitelist",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Chat & DM whitelist access control for DSH IM bots: interactive request cards, approval workflow in a designated approval chat with admin-only approve/reject/revoke, durable audit log, per-chat usage statistics, and an operator panel tab.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "client",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../im-panel/scripts/build-client.mjs .",
+    "build:host": "tsc -p tsconfig.json",
+    "build:client": "node ../im-panel/scripts/build-client.mjs .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:client": "tsc -p tsconfig.client.json",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ../../scripts/test-resolve.mjs --test --test-timeout=60000 \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "zod": "4.4.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/cordis-plugin-im-core": "*",
+    "@deepseek-ai/dsh-im": "*",
+    "@deepseek-ai/dsh-session": "*",
+    "@deepseek-ai/dsh-storage-domain": "*",
+    "@deepseek-ai/schemastery": "*",
+    "dsh-im-dispatch": "*",
+    "dsh-im-panel": "*",
+    "dsh-im-user-names": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/cordis-plugin-im-core": { "optional": true },
+    "@deepseek-ai/dsh-im": { "optional": true },
+    "@deepseek-ai/dsh-session": { "optional": true },
+    "@deepseek-ai/dsh-storage-domain": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true },
+    "dsh-im-dispatch": { "optional": true },
+    "dsh-im-panel": { "optional": true },
+    "dsh-im-user-names": { "optional": true }
+  }
+}

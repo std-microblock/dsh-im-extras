@@ -1,0 +1,36 @@
+{
+  "name": "dsh-im-file-refs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rewrites local relative and file:// Markdown links in outbound IM messages into published artifact URLs, GitHub/GitLab blob/tree URLs pinned to remote commit SHAs, or clean inline code so IM chats never render dead local links.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ../../scripts/test-resolve.mjs --test --test-timeout=60000 \"test/**/*.test.ts\""
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-im": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-im": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  }
+}

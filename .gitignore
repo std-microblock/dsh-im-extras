@@ -5,6 +5,7 @@ node_modules/
 # committed `dist` only ever drifts from `src`.
 dist/
 packages/*/client/client.js
+packages/*/viewer/
 
 # Generated per machine: points the plugins' `@deepseek-ai/*` imports at the
 # harness checkout this machine builds (see `scripts/harness-tsconfig.mjs`).

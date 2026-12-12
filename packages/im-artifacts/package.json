@@ -1,0 +1,66 @@
+{
+  "name": "dsh-im-artifacts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Published agent artifact server with self-hosted offline universal file viewer (@file-viewer/*), local Typst-to-PDF compilation with LRU cache, Range/ETag streaming, and an operator panel file browser tab.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "client",
+    "viewer",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../im-panel/scripts/build-client.mjs . && node scripts/build-viewer.mjs",
+    "build:host": "tsc -p tsconfig.json",
+    "build:client": "node ../im-panel/scripts/build-client.mjs .",
+    "build:viewer": "node scripts/build-viewer.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ../../scripts/test-resolve.mjs --test --test-timeout=60000 \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@file-viewer/capability-mermaid": "3.3.7",
+    "@file-viewer/capability-pptx-charts": "3.3.7",
+    "@file-viewer/capability-text-tools": "3.3.7",
+    "@file-viewer/core": "3.3.7",
+    "@file-viewer/renderer-archive": "3.3.7",
+    "@file-viewer/renderer-data": "3.3.7",
+    "@file-viewer/renderer-drawing": "3.3.7",
+    "@file-viewer/renderer-email": "3.3.7",
+    "@file-viewer/renderer-epub": "3.3.7",
+    "@file-viewer/renderer-image": "3.3.7",
+    "@file-viewer/renderer-media": "3.3.7",
+    "@file-viewer/renderer-mindmap": "3.3.7",
+    "@file-viewer/renderer-pdf": "3.3.7",
+    "@file-viewer/renderer-presentation": "3.3.7",
+    "@file-viewer/renderer-spreadsheet": "3.3.7",
+    "@file-viewer/renderer-text": "3.3.7",
+    "@file-viewer/renderer-word": "3.3.7",
+    "@file-viewer/web": "3.3.7",
+    "esbuild": "0.28.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  }
+}
