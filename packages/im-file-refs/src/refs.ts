@@ -6,24 +6,27 @@
  * which opens a preview pane in the local GUI. In Feishu, however, relative
  * paths and `file://` URLs are unclickable dead links.
  *
- * Before a message leaves for the chat (`im/streaming-message` and
- * `im/before-send`), this module resolves each local file link:
+ * Before a message leaves for the chat (`im/publish`, which runs over normalized
+ * Satori element trees with zero `<markdown>` nodes for both single sends and
+ * every streaming update/close frame), this module walks `<a>` elements and
+ * resolves each local file `href`:
  *
  * 1. Under `public-root/` → published artifact URL (`<pageBaseUrl>/agent-artifacts/<path>`).
  * 2. Inside a git repository with an HTTP/SSH remote → GitLab/GitHub blob or tree
  *    URL pinned to a commit SHA that exists on the remote (never exposing credentials
  *    embedded in the remote URL, and preserving `:line` / `#Lline` anchors).
- * 3. Anything else → degraded to inline code (`` `label` ``) so the chat never
+ * 3. Anything else → degraded to an inline `<code>` element so the chat never
  *    renders a broken link.
  *
- * External URLs, anchors, images (`![...](...)`), inline code spans, and fenced
- * code blocks are left untouched.
+ * External URLs, anchors, `<img>`, `<code>`, `<pre>`, and all other elements are
+ * left untouched.
  *
  * @module dsh-im-file-refs/refs
  */
 
 import { readFileSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
 
 const DEFAULT_ARTIFACTS_PREFIX = '/agent-artifacts'
 
@@ -499,276 +502,79 @@ export function resolveLocalRef(
   return url
 }
 
-/** Degrade an unresolvable local link `[label](local/path)` into clean inline code. */
-function degradeLink(label: string): string {
-  if (label.includes('`')) return label
-  return `\`${label}\``
-}
-
 /**
- * Scan `[label](destination)` starting at `start` (where `md[start] === '['`).
- * Returns the parsed link and end index (exclusive), or `undefined` if not a valid link.
+ * Recursively rewrite local file `<a>` elements inside a normalized Satori `<message>` tree
+ * (as delivered by `im/publish`, which never contains `<markdown>` nodes).
+ *
+ * - Resolvable local `<a>` links have their `href` replaced with an artifact URL or GitHub/GitLab blob/tree URL.
+ * - Unresolvable local `<a>` links degrade to `{ type: 'code', attrs: {}, children }` so chats never show dead links.
+ * - External URLs, `<img>`, `<pre>`, `<code>`, and all other elements are left untouched.
+ * - Returns the original `root` reference unchanged when no node was rewritten.
  */
-function scanMarkdownLink(
-  md: string,
-  start: number,
-): { label: string; destination: string; title: string; end: number } | undefined {
-  let i = start + 1
-  let bracketDepth = 1
-  while (i < md.length && bracketDepth > 0) {
-    const ch = md[i]
-    if (ch === '\\') {
-      i += 2
-      continue
-    }
-    if (ch === '\n' && md[i + 1] === '\n') return undefined
-    if (ch === '[') bracketDepth += 1
-    else if (ch === ']') bracketDepth -= 1
-    i += 1
-  }
-  if (bracketDepth !== 0) return undefined
-  const labelEnd = i - 1
-  if (md[i] !== '(') return undefined
-
-  const label = md.slice(start + 1, labelEnd)
-  i += 1 // skip '('
-  while (i < md.length && (md[i] === ' ' || md[i] === '\t')) i += 1
-  if (i >= md.length) return undefined
-
-  let destination = ''
-  if (md[i] === '<') {
-    i += 1
-    const destStart = i
-    while (i < md.length && md[i] !== '>' && md[i] !== '\n') {
-      if (md[i] === '\\') i += 2
-      else i += 1
-    }
-    if (md[i] !== '>') return undefined
-    destination = md.slice(destStart, i)
-    i += 1 // skip '>'
-  } else {
-    const destStart = i
-    let parenDepth = 0
-    while (i < md.length) {
-      const ch = md[i]
-      if (ch === '\\') {
-        i += 2
-        continue
-      }
-      if (ch === '\n' || ch === ' ' || ch === '\t') break
-      if (ch === '(') {
-        parenDepth += 1
-      } else if (ch === ')') {
-        if (parenDepth === 0) break
-        parenDepth -= 1
-      }
-      i += 1
-    }
-    destination = md.slice(destStart, i)
-  }
-
-  const afterDest = i
-  while (i < md.length && (md[i] === ' ' || md[i] === '\t')) i += 1
-
-  let title = ''
-  if (i < md.length && md[i] !== ')') {
-    const quote = md[i]
-    if (quote === '"' || quote === '\'' || quote === '(') {
-      const close = quote === '(' ? ')' : quote
-      const titleStart = afterDest
-      i += 1
-      while (i < md.length && md[i] !== close && md[i] !== '\n') {
-        if (md[i] === '\\') i += 2
-        else i += 1
-      }
-      if (md[i] !== close) return undefined
-      i += 1
-      title = md.slice(titleStart, i)
-      while (i < md.length && (md[i] === ' ' || md[i] === '\t')) i += 1
-    }
-  }
-
-  if (md[i] !== ')') return undefined
-  return { label, destination, title, end: i + 1 }
+export function rewriteElementRefs(root: Element<'message'>, options: RefRewriteOptions): Element<'message'> {
+  return rewriteElement(root, options) as Element<'message'>
 }
 
-/**
- * Rewrite all local file Markdown links in `markdown`, leaving fenced code blocks,
- * inline code spans, images, and external URLs untouched.
- */
-export function rewriteMarkdownRefs(markdown: string, options: RefRewriteOptions): string {
-  if (!markdown.includes('](')) return markdown
-
-  let out = ''
-  let i = 0
-  let atLineStart = true
-  let changed = false
-
-  while (i < markdown.length) {
-    // 1. Fenced code blocks (``` or ~~~) at start of line.
-    if (atLineStart) {
-      const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(markdown.slice(i))
-      if (fenceMatch !== null) {
-        const fence = fenceMatch[1] as string
-        const fenceChar = fence[0] as string
-        const fenceLen = fence.length
-        const blockStart = i
-        let nl = markdown.indexOf('\n', i)
-        if (nl === -1) {
-          out += markdown.slice(blockStart)
-          return changed ? out : markdown
-        }
-        i = nl + 1
-        while (i < markdown.length) {
-          nl = markdown.indexOf('\n', i)
-          const lineEnd = nl === -1 ? markdown.length : nl
-          const line = markdown.slice(i, lineEnd)
-          const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${String(fenceLen)},}[ \\t]*\\r?$`)
-          i = nl === -1 ? markdown.length : nl + 1
-          if (closeRe.test(line)) break
-        }
-        out += markdown.slice(blockStart, i)
-        atLineStart = true
-        continue
-      }
-    }
-
-    const ch = markdown[i] as string
-
-    // 2. Backslash escape.
-    if (ch === '\\' && i + 1 < markdown.length) {
-      out += markdown.slice(i, i + 2)
-      i += 2
-      atLineStart = false
-      continue
-    }
-
-    // 3. Inline code span.
-    if (ch === '`') {
-      let tickEnd = i
-      while (tickEnd < markdown.length && markdown[tickEnd] === '`') tickEnd += 1
-      const ticks = markdown.slice(i, tickEnd)
-      const close = markdown.indexOf(ticks, tickEnd)
-      if (close !== -1) {
-        const spanEnd = close + ticks.length
-        out += markdown.slice(i, spanEnd)
-        atLineStart = markdown.slice(i, spanEnd).endsWith('\n')
-        i = spanEnd
-        continue
-      }
-      out += ticks
-      i = tickEnd
-      atLineStart = false
-      continue
-    }
-
-    // 4. Image syntax `![alt](src)` — keep verbatim so IM media upload still works.
-    if (ch === '!' && markdown[i + 1] === '[') {
-      const img = scanMarkdownLink(markdown, i + 1)
-      if (img !== undefined) {
-        out += markdown.slice(i, img.end)
-        atLineStart = false
-        i = img.end
-        continue
-      }
-    }
-
-    // 5. Markdown link `[label](destination)`.
-    if (ch === '[') {
-      const link = scanMarkdownLink(markdown, i)
-      if (link !== undefined && !isExternalHref(link.destination)) {
-        const resolved = resolveLocalRef(link.destination, link.label, options)
-        if (resolved !== undefined) {
-          out += `[${link.label}](${resolved}${link.title})`
-        } else {
-          out += degradeLink(link.label)
-        }
-        changed = true
-        atLineStart = false
-        i = link.end
-        continue
-      }
-    }
-
-    out += ch
-    atLineStart = ch === '\n'
-    i += 1
+function rewriteElement(node: Element, options: RefRewriteOptions): Element {
+  if (node.type === 'pre' || node.type === 'code' || node.type === 'img') {
+    return node
   }
 
-  return changed ? out : markdown
-}
-
-interface ElementNode {
-  type: string
-  attrs?: Record<string, unknown>
-  children?: unknown[]
-}
-
-function isElementNode(value: unknown): value is ElementNode {
-  return typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string'
-}
-
-/**
- * Recursively rewrite local file references inside a Satori v4 element / fragment tree.
- * Returns the original reference unchanged when nothing was rewritten.
- */
-export function rewriteContentRefs<T>(content: T, options: RefRewriteOptions): T {
-  if (typeof content === 'string') {
-    return rewriteMarkdownRefs(content, options) as T
-  }
-  if (Array.isArray(content)) {
-    let changed = false
-    const next = content.map((item) => {
-      const rewritten = rewriteContentRefs(item, options)
-      if (rewritten !== item) changed = true
-      return rewritten
-    })
-    return (changed ? next : content) as T
-  }
-  if (!isElementNode(content)) return content
-
-  if (content.type === 'markdown' && typeof content.attrs?.content === 'string') {
-    const rewritten = rewriteMarkdownRefs(content.attrs.content, options)
-    if (rewritten === content.attrs.content) return content
-    return {
-      ...content,
-      attrs: { ...content.attrs, content: rewritten },
-    } as T
-  }
-
-  if (content.type === 'a' && typeof content.attrs?.href === 'string' && !isExternalHref(content.attrs.href)) {
-    const label = extractText(content.children)
-    const resolved = resolveLocalRef(content.attrs.href, label, options)
-    if (resolved !== undefined) {
+  if (node.type === 'a') {
+    const href = (node.attrs as { href?: unknown }).href
+    if (typeof href === 'string' && !isExternalHref(href)) {
+      const label = extractText(node.children)
+      const resolved = resolveLocalRef(href, label, options)
+      if (resolved !== undefined) {
+        return {
+          type: 'a',
+          attrs: { ...node.attrs, href: resolved },
+          children: node.children,
+          ...node.key === undefined ? {} : { key: node.key },
+        } as Element
+      }
+      // `<code>` accepts only text/br children under Satori normalization; flatten nested inline tags (e.g. `[`a.ts`](a.ts)`).
+      const textOnly = node.children.every(child => child.type === 'text' || child.type === 'br')
+      const children: Element[] = textOnly
+        ? node.children
+        : label === ''
+          ? []
+          : [{ type: 'text', attrs: { content: label }, children: [] } as Element]
       return {
-        ...content,
-        attrs: { ...content.attrs, href: resolved },
-      } as T
+        type: 'code',
+        attrs: {},
+        children,
+        ...node.key === undefined ? {} : { key: node.key },
+      } as Element
     }
-    return {
-      type: 'code',
-      attrs: {},
-      children: content.children ?? [],
-    } as T
+    return node
   }
 
-  if (Array.isArray(content.children) && content.children.length > 0) {
-    const rewrittenChildren = rewriteContentRefs(content.children, options)
-    if (rewrittenChildren === content.children) return content
-    return { ...content, children: rewrittenChildren } as T
-  }
-
-  return content
+  if (node.children.length === 0) return node
+  let changed = false
+  const nextChildren = node.children.map((child) => {
+    const rewritten = rewriteElement(child, options)
+    if (rewritten !== child) changed = true
+    return rewritten
+  })
+  if (!changed) return node
+  return {
+    type: node.type,
+    attrs: node.attrs,
+    children: nextChildren,
+    ...node.key === undefined ? {} : { key: node.key },
+  } as Element
 }
 
-function extractText(children: unknown[] | undefined): string {
-  if (!Array.isArray(children)) return ''
+function extractText(children: readonly Element[]): string {
   let out = ''
   for (const child of children) {
-    if (typeof child === 'string') out += child
-    else if (isElementNode(child)) {
-      if (child.type === 'text' && typeof child.attrs?.content === 'string') out += child.attrs.content
-      else out += extractText(child.children)
+    if (child.type === 'text' && typeof (child.attrs as { content?: unknown }).content === 'string') {
+      out += (child.attrs as { content: string }).content
+    } else if (child.type === 'br') {
+      out += '\n'
+    } else if (child.children.length > 0) {
+      out += extractText(child.children)
     }
   }
   return out

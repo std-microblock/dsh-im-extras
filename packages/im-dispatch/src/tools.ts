@@ -271,7 +271,7 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
   } as const
 
   if (enabled(config, 'router_reply')) {
-    tools.register(defineTool<{ text: string; quote?: string; chat?: string; thread?: boolean }>({
+    tools.register(defineTool<{ text: string; quote?: string; chat?: string }>({
       name: 'router_reply',
       description: 'Router only: send a concise markdown reply directly to the user for simple greetings, '
         + 'clarifications, or answers already known from chat/chronicle context. Never call this together with '
@@ -288,10 +288,6 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
           type: 'string',
           description: 'Chat key or bare chat id; defaults to the chat of the router session.',
         },
-        thread: {
-          type: 'boolean',
-          description: 'Set true to reply in thread when supported (defaults to false for main-timeline short answers, or matches the trigger thread if already inside a thread).',
-        },
       },
       output: { schema: routerReplyOutput, render },
       execute: (args, exec) => run(async () => await host.routerReply(caller(exec), args, exec.callId, exec.signal)),
@@ -303,7 +299,7 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
       name: 'create_task',
       description: 'Start a background task for the messages that carry a request. A new worker session receives those '
         + 'messages in the sender\'s own words, together with surrounding context. In non-direct group chats, replies '
-        + 'open a thread on the first request message where follow-ups stay scoped. Returns the task number.',
+        + 'open a thread on the last addressed request message, where follow-ups stay scoped. Returns the task number.',
       parameters: {
         title: { type: 'string', required: true, description: 'Short title of the work, in the sender\'s language.' },
         chat: {
@@ -340,7 +336,7 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
     tools.register(defineTool<{ id: number; messages: { chat?: string; message: string }[] }>({
       name: 'route_messages_to_task',
       description: 'Deliver messages to an existing task (in this chat or another chat for cross-group continuity). '
-        + 'Its worker receives each message and gains read+reply access in that chat/thread. Deduplicated by message key.',
+        + 'Its worker receives each message and gains read+reply access to that chat. Deduplicated by message key.',
       parameters: {
         id: { type: 'integer', required: true, description: 'Task number from create_task, list_tasks, or <tasks-snapshot>/<tasks-delta>.' },
         messages: {

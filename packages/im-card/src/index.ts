@@ -4,7 +4,8 @@
  * - `ctx.imCards` runs every card: one QuickJS VM per card, hooks, click callbacks, timers, `agent.send`, a data
  *   folder (`fs`, `useStoredState`) and bounded `fetch`, whole-VM snapshots that survive restarts (see `service.ts`).
  * - `im_send_card` publishes a card from a `.tsx` file (registered where `tools`, `fs` and `workingDirectory` exist).
- * - `dsh-im-output-summary` embeds ```` ```satori-tsx ```` blocks of a streamed answer through {@link ImCardsService.turn}.
+ * - One unified `im/publish` around-waterfall handler renders ```` ```satori-tsx ```` blocks (`<pre lang="satori-tsx">`)
+ *   across single sends (`im_send`, `im_reply`, `router_reply`) and streaming messages (`dsh-im-output-summary`) alike.
  * - The prebuilt quick-reply components (`PromptButton`, `PromptChoices`, `PromptForm`, `Switch`, `Segmented`,
  *   `Stepper`) are part of the card vocabulary, and {@link GUIDANCE} teaches them from the first turn on.
  * - The `im-card` skill teaches the model how to write cards.
@@ -19,7 +20,11 @@
  */
 import { readFileSync } from 'node:fs'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { ImActivity, ImApi, ImChatKey, ImFenceContext, ImFenceSession, ImMessageKey } from '@deepseek-ai/dsh-im'
+import { h, type Element } from '@deepseek-ai/cordis-plugin-im-core'
+import {
+  ImError,
+  type ImApi, type ImChatKey, type ImMessageKey, type ImPublishContext, type ImPublishResult,
+} from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -31,7 +36,7 @@ import { Config, type CardsConfig } from './config.ts'
 import { GUIDANCE, GUIDANCE_ORDER, GUIDANCE_SECTION } from './guidance.ts'
 import { CardService, requesterFrom } from './service.ts'
 import { applyCardTool } from './tools.ts'
-import { CARD_FENCE, TurnCardSet, type InlineCardTarget, type TurnCards } from './turn.ts'
+import { CARD_FENCE, GENERATING_PLACEHOLDER, TurnCardSet, type InlineCardTarget } from './turn.ts'
 
 export { bundleCard, CARD_TYPES, CardSourceError, type CardBundle } from './bundle.ts'
 export { Config, type CardsConfig } from './config.ts'
@@ -49,7 +54,7 @@ export {
   type CardActionHandler, type CardGuardContext, type CardGuardResult, type CardInteractionGuard,
   type PublishedCard, type PublishRequest, type RehearseRequest,
 } from './service.ts'
-export { CARD_FENCE, TurnCardSet, type InlineCardTarget, type TurnCards } from './turn.ts'
+export { CARD_FENCE, GENERATING_PLACEHOLDER, TurnCardSet, type InlineCardTarget } from './turn.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -60,6 +65,11 @@ declare module '@deepseek-ai/cordis' {
 
 const SKILL = readFileSync(new URL('../skill/SKILL.md', import.meta.url), 'utf8')
 
+interface StreamCardState {
+  readonly set: TurnCardSet
+  readonly offAbort: () => void
+}
+
 /** The card service, provided as `ctx.imCards`. */
 export class ImCardsService extends Service {
   static inject = ['im', 'storageDomain']
@@ -69,6 +79,7 @@ export class ImCardsService extends Service {
   readonly cards: CardService
   private readonly home: Context
   private readonly im: ImApi
+  private readonly streamStates = new Map<string, StreamCardState>()
 
   constructor(ctx: Context, config: CardsConfig) {
     super(ctx, 'imCards')
@@ -81,19 +92,23 @@ export class ImCardsService extends Service {
   async* [Service.init](): AsyncGenerator<() => Promise<void>, void> {
     const ctx = this.home
     await this.cards.open()
-    let offFence: (() => void) | undefined
-    if (this.im.fences !== undefined) {
-      offFence = this.im.fences.register({
-        lang: CARD_FENCE,
-        expressive: true,
-        open: fenceCtx => this.openFence(fenceCtx),
-      })
-      ctx.logger.info('im-card: registered %s fence renderer on ctx.im.fences', CARD_FENCE)
-    } else {
-      ctx.logger.warn('im-card: ctx.im.fences is unavailable on mounted @deepseek-ai/dsh-im (restart required to load updated harness)')
-    }
+    const offResolveChat = ctx.on('im/resolve-chat', async (request, next) => {
+      const testChat = this.config.testChat?.trim()
+      if (request.purpose === 'im_send_card_test' && testChat && request.requested === testChat) {
+        const chat = this.im.chat(testChat as ImChatKey)
+        if (chat !== undefined) return chat
+        throw new ImError('access', `Test chat ${testChat} is not admitted to IM.`)
+      }
+      return await next()
+    })
+    const offPublish = ctx.on('im/publish', (req, next) => this.handlePublish(req, next))
     yield async () => {
-      offFence?.()
+      offPublish()
+      offResolveChat()
+      const remaining = [...this.streamStates.values()]
+      this.streamStates.clear()
+      for (const state of remaining) state.offAbort()
+      await Promise.allSettled(remaining.map(state => state.set.dispose({ adopted: false })))
       await this.cards.dispose()
     }
     ctx.inject(['tools', 'fs', 'workingDirectory'], (scoped) => { applyCardTool(scoped, this.im, this.cards) })
@@ -112,26 +127,112 @@ export class ImCardsService extends Service {
   }
 
   /**
-   * Open the cards of one streamed turn (legacy helper; new callers use `ctx.im.fences`).
-   * @param activity - the turn.
-   * @param chat - the chat the turn publishes into.
-   * @returns the turn's card set.
+   * Unified `im/publish` around-waterfall handler for both single sends and streaming messages (`update` + `close`):
+   * replaces `<pre lang="satori-tsx">` elements with live interactive cards, coordinates streaming `unclosedFences`
+   * and `refresh()`, settles VMs before final publication, and adopts onto (or discards on failure of) the handle.
    */
-  turn(activity: ImActivity, chat: ImChatKey): TurnCards {
-    return new TurnCardSet(this.cards, activity, chat, a => this.filesFor(a))
+  private async handlePublish(
+    req: ImPublishContext,
+    next: () => Promise<ImPublishResult>,
+  ): Promise<ImPublishResult> {
+    if (!hasCardPre(req.content)) {
+      if (req.final && req.stream !== undefined) {
+        const existing = this.streamStates.get(req.stream.id)
+        if (existing !== undefined) {
+          this.streamStates.delete(req.stream.id)
+          existing.offAbort()
+          await existing.set.dispose({ adopted: false })
+        }
+      }
+      return await next()
+    }
+    const session = req.options.session
+    if (session === undefined) return await next()
+
+    const stream = req.stream
+    let streamState: StreamCardState | undefined
+    let set: TurnCardSet
+    if (stream !== undefined) {
+      streamState = this.streamStates.get(stream.id)
+      if (streamState === undefined) {
+        const created = this.createCardSet(session, req)
+        const offAbort = stream.onAbort(() => {
+          if (this.streamStates.get(stream.id)?.set !== created) return
+          this.streamStates.delete(stream.id)
+          void created.dispose({ adopted: false })
+        })
+        streamState = { set: created, offAbort }
+        this.streamStates.set(stream.id, streamState)
+      }
+      set = streamState.set
+      set.attach(stream.refresh)
+    } else {
+      set = this.createCardSet(session, req)
+    }
+
+    const originalContent = req.content
+    const renderNode = (pre: Element, index: number): Element[] => {
+      if (stream?.unclosedFences.has(pre)) return [h('small', h.text(GENERATING_PLACEHOLDER))]
+      return set.render(index, preTextOf(pre), true)
+    }
+
+    const cleanupFinal = async (adopted: boolean): Promise<void> => {
+      if (stream !== undefined && streamState !== undefined) {
+        if (this.streamStates.get(stream.id) === streamState) this.streamStates.delete(stream.id)
+        streamState.offAbort()
+      }
+      await set.dispose({ adopted })
+    }
+
+    try {
+      const firstPass = replaceCardPres(originalContent, renderNode)
+      if (firstPass.count === 0) {
+        if (req.final) await cleanupFinal(false)
+        return await next()
+      }
+
+      if (req.final) {
+        await set.prune(firstPass.count)
+        await set.settle()
+        const finalPass = replaceCardPres(originalContent, renderNode)
+        req.content = finalPass.tree
+        req.directives.preferExpressiveMode = true
+        const slottedTree = set.adoptCount > 0
+          ? replaceCardPres(originalContent, (pre, index) => (
+            stream?.unclosedFences.has(pre) ? [h('small', h.text(GENERATING_PLACEHOLDER))] : [set.slot(index)]
+          )).tree
+          : undefined
+
+        const result = await next()
+        if ((result.status === 'confirmed' || result.status === 'partial')
+          && result.handle !== undefined
+          && set.adoptCount > 0
+          && slottedTree !== undefined) {
+          await set.adopt(result.handle, slottedTree)
+          await cleanupFinal(true)
+        } else {
+          await cleanupFinal(false)
+        }
+        return result
+      }
+
+      req.content = firstPass.tree
+      req.directives.preferExpressiveMode = true
+      return await next()
+    } catch (error) {
+      if (req.final) await cleanupFinal(false)
+      throw error
+    }
   }
 
-  /**
-   * Open an inline `satori-tsx` fence session for `ctx.im.fences` (both direct `ctx.im.send` calls and streamed turns).
-   * Returns `undefined` when the send is not owned by a hosted session (leaving the block as ordinary Markdown).
-   */
-  openFence(fenceCtx: ImFenceContext): ImFenceSession | undefined {
-    const session = fenceCtx.session ?? fenceCtx.activity?.session.sessionId
-    if (session === undefined) return undefined
-    const requester = fenceCtx.requester ?? requesterFrom(fenceCtx.activity?.trigger?.sender)
+  private createCardSet(session: SessionId, req: ImPublishContext): TurnCardSet {
+    const trigger = this.im.sessions.trigger?.(session)
+    const quote = req.options.quote
+    const quoted = quote === undefined ? undefined : this.im.history.get(quote)
+    const requester = requesterFrom(trigger?.sender) ?? requesterFrom(quoted?.sender)
     const target: InlineCardTarget = {
       session,
-      chat: fenceCtx.chat,
+      chat: req.chat,
       ...requester === undefined ? {} : { requester },
     }
     return new TurnCardSet(this.cards, target, () => this.filesForSession(session))
@@ -178,10 +279,9 @@ export class ImCardsService extends Service {
     session: SessionId
     chat: ImChatKey
     quote?: ImMessageKey
-    thread?: string | true
     operationId?: string
     requester?: { id: string; name?: string }
-    grant?: boolean
+    cwd?: string
     typecheck?: boolean
     rehearse?: boolean
     useSessionFiles?: boolean
@@ -190,8 +290,9 @@ export class ImCardsService extends Service {
     const sessionFiles = request.useSessionFiles === true
       ? await this.filesForSession(request.session).catch(() => undefined)
       : undefined
+    const effectiveCwd = request.cwd ?? sessionFiles?.cwd
     const bundle = await bundleCard(
-      { inline: request.source, cwd: sessionFiles?.cwd ?? '/' },
+      { inline: request.source, cwd: effectiveCwd ?? '/' },
       sessionFiles?.files ?? emptyFiles,
       {
         maxModules: this.config.maxModules,
@@ -205,7 +306,7 @@ export class ImCardsService extends Service {
         bundle,
         props,
         chat: request.chat,
-        ...sessionFiles?.cwd === undefined ? {} : { cwd: sessionFiles.cwd },
+        ...effectiveCwd === undefined ? {} : { cwd: effectiveCwd },
       })
     }
     return await this.cards.publish({
@@ -213,12 +314,10 @@ export class ImCardsService extends Service {
       props,
       session: request.session,
       chat: request.chat,
-      ...sessionFiles?.cwd === undefined ? {} : { cwd: sessionFiles.cwd },
+      ...effectiveCwd === undefined ? {} : { cwd: effectiveCwd },
       ...request.quote === undefined ? {} : { quote: request.quote },
-      ...request.thread === undefined ? {} : { thread: request.thread },
       ...request.operationId === undefined ? {} : { operationId: request.operationId },
       ...request.requester === undefined ? {} : { requester: request.requester },
-      ...request.grant === undefined ? {} : { grant: request.grant },
     })
   }
 
@@ -232,10 +331,9 @@ export class ImCardsService extends Service {
     session: SessionId
     chat: ImChatKey
     quote?: ImMessageKey
-    thread?: string | true
     operationId?: string
     requester?: { id: string; name?: string }
-    grant?: boolean
+    cwd?: string
     typecheck?: boolean
   }): Promise<import('./service.ts').PublishedCard> {
     const fs = this.home.get('fs') as Context['fs'] | undefined
@@ -271,7 +369,7 @@ export class ImCardsService extends Service {
         typecheck: request.typecheck ?? true,
       },
     )
-    const resolvedCwd = normalizePath(fs.processPath(root))
+    const resolvedCwd = request.cwd ?? normalizePath(fs.processPath(root))
     const props = request.props ?? {}
     await this.cards.rehearse({ bundle, props, chat: request.chat, cwd: resolvedCwd })
     return await this.cards.publish({
@@ -281,16 +379,9 @@ export class ImCardsService extends Service {
       chat: request.chat,
       cwd: resolvedCwd,
       ...request.quote === undefined ? {} : { quote: request.quote },
-      ...request.thread === undefined ? {} : { thread: request.thread },
       ...request.operationId === undefined ? {} : { operationId: request.operationId },
       ...request.requester === undefined ? {} : { requester: request.requester },
-      ...request.grant === undefined ? {} : { grant: request.grant },
     })
-  }
-
-  /** The working directory and file reader of a turn's session, when the deployment has a filesystem. */
-  private filesFor(activity: ImActivity): Promise<{ files: CardFiles; cwd: string } | undefined> {
-    return this.filesForSession(activity.session.sessionId)
   }
 
   /** The working directory and file reader of a hosted session, when the deployment has a filesystem. */
@@ -328,6 +419,47 @@ export class ImCardsService extends Service {
       return agents?.get?.(sessionId)
     }
   }
+}
+
+function isCardPre(node: Element): boolean {
+  return node.type === 'pre'
+    && typeof node.attrs.lang === 'string'
+    && node.attrs.lang.trim().toLowerCase() === CARD_FENCE
+}
+
+function hasCardPre(node: Element): boolean {
+  if (isCardPre(node)) return true
+  return node.children.some(hasCardPre)
+}
+
+function preTextOf(node: Element): string {
+  return node.children
+    .map(child => (child.type === 'text' ? String(child.attrs.content ?? '') : preTextOf(child)))
+    .join('')
+}
+
+function replaceCardPres(
+  root: Element<'message'>,
+  replace: (pre: Element, index: number) => Element[],
+): { tree: Element<'message'>; count: number } {
+  let index = 0
+  const walk = (node: Element): Element => {
+    const children: Element[] = []
+    for (const child of node.children) {
+      if (isCardPre(child)) {
+        children.push(...replace(child, index++))
+      } else {
+        children.push(walk(child))
+      }
+    }
+    return {
+      type: node.type,
+      attrs: { ...node.attrs },
+      children,
+      ...node.key === undefined ? {} : { key: node.key },
+    } as Element
+  }
+  return { tree: walk(root) as Element<'message'>, count: index }
 }
 
 /** Split YAML-ish frontmatter (`description:` only) from a skill file. */

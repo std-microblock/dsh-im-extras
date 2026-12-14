@@ -1,38 +1,41 @@
 /**
- * The polish host: the `im/before-send` listener body, the polish log, and the per-chat switches.
+ * The polish host: the `im/send-markdown` around-waterfall handler, the polish log, and the per-chat switches.
  *
- * Two things happen to one outgoing text, in this order:
+ * Two things happen to one outgoing markdown text, in this order:
  *
  * 1. **The length guard** (`limits.maxTextChars`). A message the platform draws as a single plain text bubble may not
- *    be longer than the ceiling; one that is gets dropped with a reason the agent can act on (write it as markdown, or
- *    render it with typst and send the picture). The guard is independent of the polish switch — it is a rule about
- *    what the chat receives, not about how it is worded — and it never touches a message that really is markdown, an
- *    image, a card or a file.
- * 2. **The polish**, for the messages that are eligible (see {@link PolishHost.beforeSend}). A rewrite that grows past
- *    the same ceiling is not used: the draft goes out.
+ *    be longer than the ceiling; one that is gets dropped immediately without calling `next()` with a reason the agent
+ *    can act on (write it as markdown, or render it with typst and send the picture). The guard is independent of the
+ *    polish switch — it is a rule about what the chat receives, not about how it is worded — and it never refuses a
+ *    message whose parsed AST contains any rich element beyond plain `p`/`text`/`br`.
+ * 2. **The polish**, for the messages that are eligible (see {@link PolishHost.sendMarkdown}). A rewrite of a plain
+ *    draft that introduces any rich element is discarded (`rewrite-rich-markdown`), and a rewrite that grows past the
+ *    length ceiling is discarded (`rewrite-too-long`): in both cases the draft goes out.
  *
- * One chat's sends are decided one at a time, so the second of two quick messages is compared with the first even
- * before the first was stored. Every decision is recorded (original, result, drop and reason) in the `im_polish`
- * domain for the panel, bounded by `maxRecords`.
+ * One chat's sends are serialized around `await next()`, and dedup history (`this.pending` and durable polish records)
+ * is recorded ONLY after `next()` confirms `status === 'confirmed' || status === 'partial'`. A downstream drop or
+ * platform failure never pollutes dedup history.
  *
  * @module dsh-im-polish/host
  */
-import type { ImApi, ImChatKey, ImMessage, ImOutgoing } from '@deepseek-ai/dsh-im'
+import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
+import type {
+  ImApi, ImChat, ImChatKey, ImMessage, ImSendMarkdownContext, ImSendResult,
+} from '@deepseek-ai/dsh-im'
 import type { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import {
   DEFAULT_MAIN_STYLE, DEFAULT_SUB_STYLES, mergePolishConfig, resolveChat,
   type PolishConfig, type PolishConfigOverride, type ResolvedChatConfig, type RuleSubject, type StyleConfig,
 } from './config.ts'
-import { textContent } from './content.ts'
 import { imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord, type PolishSettingsOverride } from './domain.ts'
 import type { Complete } from './llm.ts'
-import { tooLongMessage, usesMarkdown } from './markdown.ts'
+import { hasCodeOrTable, hasRichElements, hasRichMarkdown, tooLongMessage } from './markdown.ts'
 import { decide, type PolishOutcome } from './polisher.ts'
 import { DEFAULT_POLISH_SYSTEM_TEMPLATE, DEFAULT_POLISH_USER_TEMPLATE } from './prompt.ts'
 
 /** What the host needs from its surroundings; the service passes the live services, a test passes stubs. */
 export interface PolishHostDeps {
-  im: Pick<ImApi, 'history' | 'format' | 'sessions' | 'chat'>
+  im: Pick<ImApi, 'history' | 'format' | 'sessions' | 'chat' | 'markdown'>
   storage: Pick<DomainFacility, 'open'>
   /** The model call; absent when no `llm` service is mounted. */
   complete: () => Complete | undefined
@@ -122,66 +125,121 @@ export class PolishHost {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // the send listener
+  // the send-markdown around-waterfall listener
 
   /**
-   * Polish one outgoing publication in place: replace `content`, or set `drop`.
+   * Around-waterfall handler for `im/send-markdown`: enforces the plain-text bubble ceiling, optionally polishes and
+   * repeat-checks `req.text`, calls `next()`, and records dedup history + durable polish logs only after `next()`
+   * confirms `status === 'confirmed' || status === 'partial'`.
    *
-   * The length guard runs first and independently of the polish switch: a message the platform draws as one plain
-   * text bubble may not exceed `limits.maxTextChars`, whether or not this chat gets its wording rewritten. A message
-   * that is really markdown (or an image, a card, a file — `textContent` refuses those) is not measured: a document
-   * is allowed to be long, a chat bubble is not.
-   * @param outgoing - the draft of `im/before-send`.
+   * @param req - the mutable markdown send context.
+   * @param next - downstream markdown parse, `im/publish`, and platform send.
+   * @returns the send result (or an immediate dropped failure without calling `next()`).
    */
-  async beforeSend(outgoing: ImOutgoing): Promise<void> {
-    if (outgoing.drop !== undefined) return
-    const text = textContent(outgoing.content)
-    if (text === undefined) return
-    const subject = this.subjectOf(outgoing.chat, outgoing.options.session)
-    const draft = text.text.trim()
-    const cfg = this.effectiveConfig()
+  async sendMarkdown(
+    req: ImSendMarkdownContext,
+    next: () => Promise<ImSendResult>,
+  ): Promise<ImSendResult> {
+    const originalText = req.text
+    const draft = originalText.trim()
+    if (draft === '') return await next()
+
+    let draftElements: readonly Element[]
+    let draftHasRich: boolean
+    let subject: RuleSubject
+    let cfg: PolishConfig
+    let refused: string | undefined
+    let chatConfig: ResolvedChatConfig
+    try {
+      draftElements = this.parseElements(draft)
+      draftHasRich = hasRichElements(draftElements)
+      subject = this.subjectOf(req.chat, req.options.session, req.chatInfo)
+      cfg = this.effectiveConfig()
+      refused = this.ceiling(draft, draftHasRich)
+      chatConfig = this.resolve(subject)
+    } catch (error) {
+      // A broken polish must never cost the agent its message.
+      this.deps.logger.warn('IM polish failed for %s; sending as is: %s', req.chat, error)
+      req.text = originalText
+      return await next()
+    }
+
     const { limits } = cfg
-    const refused = this.ceiling(draft, text.markdown)
     if (refused !== undefined) {
-      outgoing.drop = refused
       this.deps.logger.info('IM polish dropped a %d-character text bubble in %s (limit %d)',
-        charCount(draft), outgoing.chat, limits.maxTextChars)
-      await this.record(outgoing.chat, subject, outgoing.options.session, draft, {
+        charCount(draft), req.chat, limits.maxTextChars)
+      await this.record(req.chat, subject, req.options.session, draft, {
         action: 'dropped', text: draft, reason: 'too-long', dropMessage: refused, subs: [], attempts: [],
       }, this.now())
-      return
+      return { status: 'failed', dropped: true, error: refused }
     }
-    const chatConfig = this.resolve(subject)
-    if (!chatConfig.enabled) return
-    if (charCount(draft) < limits.minChars) return
-    if (draft.length > limits.maxInputChars || draft.split('\n').length > limits.maxLines) return
-    // Code and tables are content: their wording is not the bot's voice.
-    if (/```|^\s*\|.*\|\s*$/m.test(draft)) return
-    await this.serial(outgoing.chat, async () => {
+
+    if (!chatConfig.enabled) return await next()
+    if (charCount(draft) < limits.minChars) return await next()
+    if (draft.length > limits.maxInputChars || draft.split('\n').length > limits.maxLines) return await next()
+    // Code blocks and tables are content: their wording is not the bot's voice.
+    if (hasCodeOrTable(draftElements)) return await next()
+
+    return await this.serial(req.chat, async () => {
       const started = this.now()
-      let outcome = await this.decideFor(outgoing.chat, draft, text.markdown, chatConfig, outgoing.options.session)
-      // A rewrite may not turn a short bubble into a wall of text: the draft kept the ceiling, so it goes out instead.
-      if (outcome.action === 'rewritten' && this.ceiling(outcome.text, text.markdown) !== undefined) {
-        outcome = { ...outcome, action: 'kept', text: draft, reason: 'rewrite-too-long' }
+      let outcome: PolishOutcome
+      try {
+        outcome = await this.decideFor(req.chat, draft, draftHasRich, chatConfig, req.options.session)
+        outcome = this.guardRewrite(outcome, draft, draftHasRich)
+      } catch (error) {
+        // A broken polish must never cost the agent its message.
+        this.deps.logger.warn('IM polish failed for %s; sending as is: %s', req.chat, error)
+        req.text = originalText
+        return await next()
       }
-      if (outcome.action === 'dropped') outgoing.drop = outcome.dropMessage ?? 'repeat'
-      else {
-        if (outcome.action === 'rewritten') outgoing.content = text.rebuild(outcome.text)
-        this.remember(outgoing.chat, outcome.text)
+
+      if (outcome.action === 'dropped') {
+        const dropMessage = outcome.dropMessage ?? 'repeat'
+        await this.record(req.chat, subject, req.options.session, draft, outcome, started)
+        return { status: 'failed', dropped: true, error: dropMessage }
       }
-      await this.record(outgoing.chat, subject, outgoing.options.session, draft, outcome, started)
+
+      if (outcome.action === 'rewritten') {
+        req.text = outcome.text
+      }
+      const result = await next()
+      if (result.status === 'confirmed' || result.status === 'partial') {
+        this.remember(req.chat, outcome.text)
+        await this.record(req.chat, subject, req.options.session, draft, outcome, started)
+      }
+      return result
     })
+  }
+
+  private parseElements(source: string): readonly Element[] {
+    if (source.trim() === '') return []
+    return this.deps.im.markdown.parse(source).elements
+  }
+
+  private guardRewrite(outcome: PolishOutcome, draft: string, draftHasRich: boolean): PolishOutcome {
+    if (outcome.action !== 'rewritten') return outcome
+    const rewrittenRich = hasRichMarkdown(outcome.text, this.deps.im.markdown)
+    // Plain-text rich-element guard: rewriting plain prose must never introduce rich markdown/HTML elements.
+    if (!draftHasRich && rewrittenRich) {
+      return { ...outcome, action: 'kept', text: draft, reason: 'rewrite-rich-markdown' }
+    }
+    // A rewrite may not turn a short bubble into a wall of text: the draft kept the ceiling, so it goes out instead.
+    if (this.ceiling(outcome.text, rewrittenRich) !== undefined) {
+      return { ...outcome, action: 'kept', text: draft, reason: 'rewrite-too-long' }
+    }
+    return outcome
   }
 
   /**
    * The refusal of a message that would go out as one plain text bubble above the ceiling.
    * @param value - the text of the message (or of a rewrite of it).
-   * @param markdown - the message travels in a `<markdown>` element; prose in one still renders as plain text.
+   * @param rich - precomputed `hasRichElements` result when the caller already parsed `value`.
    * @returns what the agent reads when the message is refused, or undefined when it may go out as it is.
    */
-  ceiling(value: string, markdown: boolean): string | undefined {
+  ceiling(value: string, rich?: boolean): string | undefined {
     const text = value.trim()
-    if (markdown && usesMarkdown(text)) return undefined
+    const isRich = rich ?? hasRichMarkdown(text, this.deps.im.markdown)
+    if (isRich) return undefined
     const { maxTextChars } = this.effectiveConfig().limits
     return charCount(text) > maxTextChars ? tooLongMessage(charCount(text), maxTextChars) : undefined
   }
@@ -195,22 +253,22 @@ export class PolishHost {
    */
   async preview(chat: ImChatKey | '', draft: string, session?: string): Promise<PolishOutcome> {
     const text = draft.trim()
+    const draftHasRich = hasRichElements(this.parseElements(text))
     // The preview answers the same question a send would, ceiling included.
-    const refused = this.ceiling(text, false)
+    const refused = this.ceiling(text, draftHasRich)
     if (refused !== undefined) {
       return { action: 'dropped', text, reason: 'too-long', dropMessage: refused, subs: [], attempts: [] }
     }
     const cfg = this.effectiveConfig()
-    if (chat === '') {
-      const chatConfig: ResolvedChatConfig = {
-        enabled: cfg.enabled,
-        style: { ...cfg.style, subs: [...cfg.style.subs] },
-        note: cfg.note?.trim() ?? '',
-      }
-      return this.decideFor('', text, false, chatConfig, session)
-    }
-    const subject = this.subjectOf(chat, session)
-    return this.decideFor(chat, text, false, this.resolve(subject), session)
+    const chatConfig: ResolvedChatConfig = chat === ''
+      ? {
+          enabled: cfg.enabled,
+          style: { ...cfg.style, subs: [...cfg.style.subs] },
+          note: cfg.note?.trim() ?? '',
+        }
+      : this.resolve(this.subjectOf(chat, session))
+    const outcome = await this.decideFor(chat, text, draftHasRich, chatConfig, session)
+    return this.guardRewrite(outcome, text, draftHasRich)
   }
 
   private async decideFor(
@@ -260,8 +318,8 @@ export class PolishHost {
   }
 
   /** The chat and sending session, as the rules see them. */
-  subjectOf(chat: ImChatKey, session: string | undefined): RuleSubject {
-    const info = this.deps.im.chat(chat)
+  subjectOf(chat: ImChatKey, session: string | undefined, chatInfo?: ImChat): RuleSubject {
+    const info = chatInfo ?? this.deps.im.chat(chat)
     const record = session === undefined ? undefined : this.deps.im.sessions.of(session as never)
     return {
       chat,

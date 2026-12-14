@@ -13,32 +13,28 @@ export interface Logger {
 export interface ChatRefLike {
   id: string
   type: string
+  parent?: ChatRefLike
+  rootMessageId?: string
 }
 
 export interface ImChatLike {
   key: string
   bot?: string
   ref: ChatRefLike
+  parent?: string
+  rootMessage?: string
   source: string
 }
 
 export interface ImMessageLike {
   key: string
   seq?: number
-  chat: { key: string; ref?: ChatRefLike }
-  thread?: { id: string; root?: string }
+  chat: { key: string; ref?: ChatRefLike; parent?: string; rootMessage?: string }
   sender?: { id: string; name?: string; self?: boolean }
 }
 
 export interface ImStoredMessage extends ImMessageLike {
   quote?: { key: string; sender?: { id: string; name?: string; isBot?: boolean; self?: boolean }; text?: string }
-}
-
-export interface ImBindingLike {
-  chat: string
-  writable: boolean
-  home?: boolean
-  thread?: string
 }
 
 export interface ImCompositionLike {
@@ -53,7 +49,7 @@ export interface ImSessionRecordLike {
   sessionId: string
   key: string
   owner: string
-  bindings: readonly ImBindingLike[]
+  chat?: string
   parent?: string
   output?: string
   meta?: Record<string, unknown>
@@ -67,7 +63,7 @@ export interface ImSessionSpecLike {
   key: string
   owner: string
   composition: ImCompositionLike
-  bindings: ImBindingLike[]
+  chat?: string
   output?: string
   parent?: string
   meta?: Record<string, unknown>
@@ -87,7 +83,6 @@ export interface ImDeliveryLike {
 export interface ImSendOptionsLike {
   session?: string
   quote?: string
-  thread?: string | true
   operationId?: string
   signal?: AbortSignal
 }
@@ -106,7 +101,8 @@ export interface ImHistoryLike {
 }
 
 export interface BotLike {
-  supports?(key: string, target?: { chat: ChatRefLike; thread?: string }): boolean
+  supports?(key: string, target?: { chat: ChatRefLike }): boolean
+  threadChat?(parent: ChatRefLike, rootMessageId: string, name?: string): ChatRefLike | undefined
 }
 
 export interface ImSessionsLike {
@@ -115,15 +111,20 @@ export interface ImSessionsLike {
   get?(keyOrId: string): ImHostedRecord | undefined
   list?(filter?: { owner?: string; chat?: string; parent?: string }): ImHostedRecord[]
   ensure?(spec: ImSessionSpecLike): Promise<ImHostedRecord>
-  bind?(target: string, bindings: ImBindingLike[]): Promise<unknown>
+  setChat?(target: string, chat: string | undefined): Promise<unknown>
   deliver?(target: string, delivery: ImDeliveryLike): Promise<void>
   agent?(target: string): Promise<unknown>
 }
 
 export interface ImService {
   send(chat: string, content: unknown, options?: ImSendOptionsLike): Promise<ImSendResultLike>
+  sendMarkdown?(chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike>
+  readonly markdown?: {
+    parse(source: string): { readonly elements: unknown[] }
+  }
   bot(chat: string): BotLike
   chat?(chat: string): ImChatLike | undefined
+  threadChat?(parent: string, rootMessage: string): Promise<ImChatLike | undefined>
   readonly history?: ImHistoryLike
   readMessage?(chat: string, id: string, signal?: AbortSignal): Promise<ImStoredMessage>
   status?(): {
@@ -154,7 +155,7 @@ export interface ImTaskStartLike {
   deliveryMode?: 'steer' | 'followup' | 'inject'
   worker?: ImCompositionLike
   output?: string
-  placement?: { bindings: ImBindingLike[]; trigger?: ImStoredMessage }
+  placement?: { chat: string; trigger?: ImStoredMessage }
   id?: string
   meta?: Record<string, unknown>
   signal?: AbortSignal
@@ -164,7 +165,7 @@ export interface ImTasksLike {
   start(request: ImTaskStartLike): Promise<ImTaskLike>
   of(session: string): ImTaskLike | undefined
   describe?(worker: string, profile: { followThread?: boolean }): Promise<ImTaskLike>
-  relocate?(worker: string, bindings: ImBindingLike[]): Promise<ImTaskLike>
+  relocate?(worker: string, chat: string): Promise<ImTaskLike>
 }
 
 export interface PublishedCardLike {
@@ -172,7 +173,6 @@ export interface PublishedCardLike {
   status: 'confirmed' | 'failed' | 'uncertain' | 'partial'
   message?: string
   seq?: number
-  thread?: string
   error?: string
 }
 
@@ -183,10 +183,8 @@ export interface ImCardsLike {
     session: string
     chat: string
     quote?: string
-    thread?: string | true
     operationId?: string
     requester?: { id: string; name?: string }
-    grant?: boolean
     typecheck?: boolean
     rehearse?: boolean
     useSessionFiles?: boolean
@@ -197,10 +195,8 @@ export interface ImCardsLike {
     session: string
     chat: string
     quote?: string
-    thread?: string | true
     operationId?: string
     requester?: { id: string; name?: string }
-    grant?: boolean
     typecheck?: boolean
   }): Promise<PublishedCardLike>
 }
@@ -280,20 +276,8 @@ export interface ToolsLike {
   register(definition: ToolDefinitionLike): () => void
 }
 
-/** Return the home writable binding of a hosted session record. */
-export function homeBinding(session: { bindings: readonly ImBindingLike[] }): ImBindingLike | undefined {
-  const writable = session.bindings.filter(binding => binding.writable)
-  return writable.find(binding => binding.home === true) ?? writable[0]
-}
-
 /** Extract the platform id from a `${botId}|${platformId}` global key. */
 export function platformId(key: string): string {
   const at = key.indexOf('|')
   return at < 0 ? key : key.slice(at + 1)
-}
-
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    'im/stored'(message: ImStoredMessage): void
-  }
 }

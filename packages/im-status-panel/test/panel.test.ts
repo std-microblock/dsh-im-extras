@@ -46,7 +46,7 @@ function message(
 ): StreamingMessageLike {
   return {
     activity: {
-      session: { sessionId, key: 'task:1', owner: 'task', bindings: [] },
+      session: { sessionId, key: 'task:1', owner: 'task' },
       turn: 1,
       status: 'running',
       ...trigger === undefined ? {} : { trigger },
@@ -171,7 +171,7 @@ test('TurnSourceTracker attributes turns without an IM trigger accurately', () =
   tracker.record('im-s1', { type: 'user/message', data: { source: { kind: 'schedule' } } })
   tracker.record('im-s1', { type: 'turn/start', data: { turn: 2 } })
   const sched = withPageLink({
-    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task', bindings: [] }, turn: 2, status: 'running' },
+    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task' }, turn: 2, status: 'running' },
     part: 'progress',
   }, built, BASE, source) as Node[]
   assert.equal(sched[1]!.children[1]!.children[0]!.attrs.content, '触发原因：定时任务触发')
@@ -179,7 +179,7 @@ test('TurnSourceTracker attributes turns without an IM trigger accurately', () =
   tracker.record('im-s1', { type: 'user/message', data: { source: { kind: 'session-auto-resume' } } })
   tracker.record('im-s1', { type: 'turn/start', data: { turn: 3 } })
   const resume = withPageLink({
-    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task', bindings: [] }, turn: 3, status: 'running' },
+    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task' }, turn: 3, status: 'running' },
     part: 'progress',
   }, built, BASE, source) as Node[]
   assert.equal(resume[1]!.children[1]!.children[0]!.attrs.content, '触发原因：Harness 重启后自动恢复触发')
@@ -190,7 +190,7 @@ test('TurnSourceTracker attributes turns without an IM trigger accurately', () =
   })
   tracker.record('im-s1', { type: 'turn/start', data: { turn: 4 } })
   const card = withPageLink({
-    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task', bindings: [] }, turn: 4, status: 'running' },
+    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task' }, turn: 4, status: 'running' },
     part: 'progress',
   }, built, BASE, source) as Node[]
   assert.equal(card[1]!.children[1]!.children[0]!.attrs.content, '触发原因：交互卡片回调触发')
@@ -198,7 +198,7 @@ test('TurnSourceTracker attributes turns without an IM trigger accurately', () =
   tracker.record('im-s1', { type: 'user/message', data: { source: { kind: 'self-notify' } } })
   tracker.record('im-s1', { type: 'turn/start', data: { turn: 5 } })
   const selfNotify = withPageLink({
-    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task', bindings: [] }, turn: 5, status: 'running' },
+    activity: { session: { sessionId: 'im-s1', key: 'task:1', owner: 'task' }, turn: 5, status: 'running' },
     part: 'progress',
   }, built, BASE, source) as Node[]
   assert.equal(selfNotify[1]!.children[1]!.children[0]!.attrs.content, '触发原因：自投递回调（self-notify）触发')
@@ -211,7 +211,6 @@ test('TurnSourceTracker ignores context injections and preserves card / self-not
     key: 'lark:bot|om_card',
     seq: 12,
     chat: { key: 'lark:bot|oc_1', bot: 'lark:bot', ref: { id: 'oc_1', type: 'group' }, source: 's1' },
-    thread: { id: 'omt_1', root: 'om_card' },
     sender: { id: 'ou_bot', self: true },
   }
 
@@ -222,7 +221,7 @@ test('TurnSourceTracker ignores context injections and preserves card / self-not
     type: 'user/message',
     data: {
       source: { kind: 'im', form: 'relay' },
-      content: [{ type: 'text', text: '<im-card id="c1" chat="lark:bot|oc_1" message="lark:bot|om_card" thread="omt_1" user="u1" user-id="u1" />' }],
+      content: [{ type: 'text', text: '<im-card id="c1" chat="lark:bot|oc_1" message="lark:bot|om_card" user="u1" user-id="u1" />' }],
     },
   })
   tracker.record('im-s1', {
@@ -236,7 +235,7 @@ test('TurnSourceTracker ignores context injections and preserves card / self-not
 
   const cardWithTrigger = withPageLink({
     activity: {
-      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks', bindings: [] },
+      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks' },
       turn: 6,
       status: 'running',
       trigger: cardTrigger,
@@ -254,7 +253,7 @@ test('TurnSourceTracker ignores context injections and preserves card / self-not
   })
   const selfNotifyWithAnchor = withPageLink({
     activity: {
-      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks', bindings: [] },
+      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks' },
       turn: 7,
       status: 'running',
       trigger: cardTrigger,
@@ -272,7 +271,7 @@ test('TurnSourceTracker ignores context injections and preserves card / self-not
   })
   const routerDispatched = withPageLink({
     activity: {
-      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks', bindings: [] },
+      session: { sessionId: 'im-s1', key: 'task:320', owner: 'session-tasks' },
       turn: 8,
       status: 'running',
       trigger: { ...cardTrigger, key: 'lark:bot|om_user', sender: { id: 'ou_u1', self: false } },

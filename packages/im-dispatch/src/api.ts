@@ -1,12 +1,12 @@
 /**
- * Contract of the dispatch strategy: one read-only router session per chat (per topic on topic-mode chats) that reads
+ * Contract of the dispatch strategy: one router session per chat (including first-class thread chats) that reads
  * every admitted message and routes it, the workers it starts through `ctx.imTasks`, JavaScript route rules, and the
  * tools both sides use.
  *
- * A router (`key: 'dispatch:chat:<chat key>'` or `'dispatch:topic:<chat key>:<thread>'`, owner `dispatch`) holds a
- * read-only binding to its chat and publishes nothing by itself: its output renderer is `none`, and it speaks only
- * through `router_reply`. Route rules are per task worker, evaluated against every admitted message of the chats that
- * worker reads; `copy` keeps the router's own delivery and `cut` withholds it.
+ * A router (`key: 'dispatch:chat:<chat key>'`, owner `dispatch`) uses `output: 'none'` and speaks only through
+ * `router_reply` (enforced via the `im/resolve-chat` waterfall). Route rules are per task worker, evaluated against
+ * every admitted message of the chats in that worker's scope; `copy` keeps the router's own delivery and `cut`
+ * withholds it.
  *
  * The owner name, the storage unit (`im_rules`), the tool names and the rule language are stable, so a deployment keeps
  * its routers, its chats and its rules across versions.
@@ -21,7 +21,7 @@ export type { ChronicleConfig } from './chronicle/api.ts'
 export const DISPATCHER_KEY = 'dispatch:main'
 /** Session key prefix for per-chat (group / direct) router sessions. */
 export const DISPATCHER_CHAT_PREFIX = 'dispatch:chat:'
-/** Session key prefix for per-topic router sessions on topic-mode chats. */
+/** Legacy per-topic router session prefix retained only for recognizing pre-migration session records. */
 export const DISPATCHER_TOPIC_PREFIX = 'dispatch:topic:'
 /** Owner name of all dispatch router sessions. */
 export const DISPATCHER_OWNER = 'dispatch'
@@ -29,14 +29,10 @@ export const DISPATCHER_OWNER = 'dispatch'
 export const BY = DISPATCHER_OWNER
 
 /**
- * Resolve the stable IM session key of the router serving one chat (or topic).
- * Regular groups and DMs share one router per chat (`dispatch:chat:<chatKey>`); topic-mode chats
- * isolate each topic (`dispatch:topic:<chatKey>:<threadId>`).
+ * Resolve the stable IM session key of the router serving one chat (`dispatch:chat:<chatKey>`).
+ * Threads and topic-mode topics are first-class chats, so every chat maps uniformly by `chat.key`.
  */
-export function routerKeyOf(chat: { key: string; ref: { type: string } }, threadId?: string): string {
-  if (chat.ref.type === 'topic' && threadId !== undefined && threadId !== '') {
-    return `${DISPATCHER_TOPIC_PREFIX}${chat.key}:${threadId}`
-  }
+export function routerKeyOf(chat: { key: string }): string {
   return `${DISPATCHER_CHAT_PREFIX}${chat.key}`
 }
 
@@ -156,7 +152,7 @@ export interface DispatchConfig {
   autoThread: boolean
   /**
    * Platforms (the `platform` prefix of a bot id, `qq` in `qq:123`) whose chats have no reply threads: `autoThread`
-   * never confines a task there. A bot whose `supports('message.thread')` answers `false` is treated the same way.
+   * never derives a thread chat there. A bot whose `im.threadChat(...)` returns `undefined` is treated the same way.
    */
   threadlessPlatforms: string[]
   /** Soft/hard per-turn step budget for group router sessions (default 5). */

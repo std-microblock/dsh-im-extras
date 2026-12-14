@@ -20,14 +20,12 @@ export interface CardRecord {
   id: string
   /** Session that published the card (receives `agent.send`). */
   session: string
-  /** Chat key the card is published in. */
+  /** Chat key the card is published in (may be a thread chat key). */
   chat: string
   /** Platform message id of the message carrying the card, once known. */
   message?: string
   /** Bot id of that message. */
   bot?: string
-  /** Thread id the message carrying the card lives in, once known. */
-  thread?: string
   /**
    * Mode the message was published in and the kind of its part, as the publication's handle reported them: an edit
    * after a restart rebuilds the handle in them (Lark `card` / `card-inline`, QQ `markdown` / `message` …).
@@ -38,8 +36,6 @@ export interface CardRecord {
   sentAt?: number
   /** What the chat platform could do with the card when it was published. */
   platform?: CardPlatform
-  /** Published without the session's write grant (the operator's test chat): resends go out without it too. */
-  ungranted?: true
   placement: CardPlacement
   bundle: CardBundle
   props: unknown
@@ -69,8 +65,6 @@ export interface HostRecord {
   chat: string
   bot: string
   message: string
-  /** Thread id the host message lives in, once known. */
-  thread?: string
   /** Mode and part kind of that message (see {@link CardRecord.mode}). */
   mode?: string
   partKind?: string
@@ -95,18 +89,17 @@ const platformSchema = z.object({
   name: z.string(), edit: z.boolean(), buttons: z.boolean(), forms: z.boolean(), toast: z.boolean(),
 })
 
+// `z.looseObject` keeps storage tolerant of legacy `ungranted` / `thread` fields on existing persisted records.
 const cardSchema = z.looseObject({
   id: z.string(),
   session: z.string(),
   chat: z.string(),
   message: z.exactOptional(z.string()),
   bot: z.exactOptional(z.string()),
-  thread: z.exactOptional(z.string()),
   mode: z.exactOptional(z.string()),
   partKind: z.exactOptional(z.string()),
   sentAt: z.exactOptional(z.number()),
   platform: z.exactOptional(platformSchema),
-  ungranted: z.exactOptional(z.literal(true)),
   placement: z.union([
     z.object({ kind: z.literal('message') }),
     z.object({ kind: z.literal('slot'), host: z.string(), index: z.number().int().nonnegative() }),
@@ -133,7 +126,6 @@ const hostSchema = z.looseObject({
   chat: z.string(),
   bot: z.string(),
   message: z.string(),
-  thread: z.exactOptional(z.string()),
   mode: z.exactOptional(z.string()),
   partKind: z.exactOptional(z.string()),
   sentAt: z.exactOptional(z.number()),

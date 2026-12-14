@@ -1,27 +1,28 @@
 /**
  * `dsh-im-polish`: send-time wording polish for dsh-im, plus the ceiling on one plain text bubble.
  *
- * The plugin listens to `im/before-send`. A text message longer than `limits.maxTextChars` that the platform would draw
- * as one plain text bubble is dropped with a reason the agent can act on: write it as markdown (headings, lists, code,
- * links — the platform renders those), render it with typst and send the picture, or cut it down. A message that really
- * is markdown, an image, a card or a file is not measured.
+ * The plugin listens to the `im/send-markdown` around-waterfall. A text message longer than `limits.maxTextChars` that
+ * parses into plain text only (`p`/`text`/`br`) is dropped without calling `next()` with a reason the agent can act on:
+ * write it as markdown (headings, lists, code, links — the platform renders those), render it with typst and send the
+ * picture, or cut it down. A message whose parsed AST contains any rich element is not measured.
  *
  * A message that passes the ceiling and is eligible is rewritten in the configured style — one main style plus a few
  * sub-styles drawn at random per send — by a short model call that also sees the chat's recent messages and the bot's
  * own last few, so successive messages neither sound alike nor say the same thing twice. A rewrite that loses a link,
- * a mention, a number or code, or adds a line break, is discarded and the original goes out; a rewrite that outgrows
- * the ceiling is discarded the same way. A message that repeats one of the bot's recent messages (bigram Dice at or
+ * a mention, a number or code, adds a line break, introduces rich markdown into plain prose, or outgrows the ceiling is
+ * discarded and the original goes out. A message that repeats one of the bot's recent messages (bigram Dice at or
  * above `repeat.threshold`, or the model's skip marker on a draft that is close to one) is retried once with feedback
- * and otherwise dropped: the send then reports `dropped: true` with a reason the agent reads.
+ * and otherwise dropped without calling `next()`. Dedup history is recorded only after `await next()` confirms
+ * `confirmed` or `partial`.
  *
- * Messages with images, files, cards or other elements, streams, code blocks, tables and long answers are left
- * unchecked by the polish. Every decision is recorded in the `im_polish` storage domain; `ctx.imPolish` lists the
- * records, counts them, previews a decision and switches the polish per chat for the panel.
+ * Messages published directly as images/files/cards via `im.send`, streams, code blocks (`<pre>`), tables (`<table>`)
+ * and long answers are left unchecked by the polish. Every decision is recorded in the `im_polish` storage domain;
+ * `ctx.imPolish` lists the records, counts them, previews a decision and switches the polish per chat for the panel.
  *
  * @module dsh-im-polish
  */
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { ImChatKey, ImOutgoing } from '@deepseek-ai/dsh-im'
+import type { ImChatKey, ImSendMarkdownContext } from '@deepseek-ai/dsh-im'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import { Config, type PolishConfig } from './config.ts'
@@ -39,7 +40,6 @@ export {
   type ContextConfig, type LimitsConfig, type ModelConfig, type PolishConfig, type PolishConfigOverride,
   type PolishRule, type RepeatConfig, type ResolvedChatConfig, type RuleSubject, type StyleConfig,
 } from './config.ts'
-export { textContent, type TextContent } from './content.ts'
 export {
   imPolishDomain, type ChatOverride, type ImPolishDomain, type PolishRecord, type PolishSettingsOverride,
 } from './domain.ts'
@@ -48,7 +48,9 @@ export {
   type PolishSettingsView, type PolishStats,
 } from './host.ts'
 export { complete, COMPLETION_TIMEOUT_CODE, type Complete, type CompletionRequest } from './llm.ts'
-export { tooLongMessage, usesMarkdown } from './markdown.ts'
+export {
+  hasCodeOrTable, hasRichElements, hasRichMarkdown, tooLongMessage, usesMarkdown, type MarkdownParser,
+} from './markdown.ts'
 export { decide, repeatMessage, type PolishAttempt, type PolishInput, type PolishOutcome } from './polisher.ts'
 export { applyPanel, POLISH_TAB, polishTab, type PanelHost, type PanelTabDefinition } from './panel.ts'
 export {
@@ -97,14 +99,8 @@ export class ImPolishService extends Service {
   async* [Service.init](): AsyncGenerator<() => Promise<void>, void> {
     await this.host.open()
     yield async () => { await this.host.dispose() }
-    this.home.on('im/before-send', async (outgoing: ImOutgoing, next) => {
-      try {
-        await this.host.beforeSend(outgoing)
-      } catch (error) {
-        // A broken polish must never cost the agent its message.
-        this.home.logger.warn('IM polish failed for %s; sending as is: %s', outgoing.chat, error)
-      }
-      return next()
+    this.home.on('im/send-markdown', async (req: ImSendMarkdownContext, next) => {
+      return await this.host.sendMarkdown(req, next)
     })
     // The operator panel is optional: its tab appears when `dsh-im-panel` is mounted.
     applyPanel(this.home, this)

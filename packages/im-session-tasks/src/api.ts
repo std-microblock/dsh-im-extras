@@ -4,7 +4,7 @@
  * may speak through a placement, and may hand further messages to a worker with {@link ImTasks.deliver}. The service
  * routes no inbound message by itself.
  */
-import type { ImBinding, ImChatKey, ImComposition, ImMessage, ImSessionRecord } from '@deepseek-ai/dsh-im'
+import type { ImChatKey, ImComposition, ImMessage, ImSessionRecord } from '@deepseek-ai/dsh-im'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 
@@ -36,7 +36,7 @@ export interface ImTask {
   session: SessionId
   /** Session that started the task (the task's owner). */
   owner: SessionId
-  /** Home chat of the worker (the `home` binding of its placement). */
+  /** Default chat of the worker. */
   chat: ImChatKey
   /** Caller-owned data stored with the task; the service never reads it. */
   meta?: Record<string, unknown>
@@ -59,11 +59,11 @@ export interface ImTaskDescribe {
   note?: string
 }
 
-/** Where a new worker may speak and which message its first turn answers. */
+/** Where a new worker speaks by default and which message its first turn answers. */
 export interface ImTaskPlacement {
-  /** Chats the worker may use, each optionally confined to a `thread`; exactly one should be `home`. */
-  bindings: ImBinding[]
-  /** Message the worker's first turn answers; its renderer quotes it and replies in its thread. */
+  /** Default chat the worker speaks in. */
+  chat: ImChatKey
+  /** Message the worker's first turn answers; its renderer quotes it when in scope. */
   trigger?: ImMessage
 }
 
@@ -86,8 +86,8 @@ export interface ImTaskStart {
   /** Output renderer of the worker; default: none (the worker publishes with its IM tools). */
   output?: string
   /**
-   * Bindings and trigger of the worker. Omitted: the placer registered for the owner record's `owner` name decides,
-   * else the default placement (the owner's current trigger chat and thread, else a copy of its home binding).
+   * Default chat and trigger of the worker. Omitted: the placer registered for the owner record's `owner` name decides,
+   * else the default placement (the owner's current trigger chat, else its default `chat`).
    */
   placement?: ImTaskPlacement
   /** Idempotency key of the start (a tool call id); a replay returns the same task. */
@@ -109,7 +109,7 @@ export interface ImTaskFilter {
  * Decides the placement of a task its request leaves open, for the owners registered under one owner name.
  * @param request - the start request without a placement.
  * @param owner - the hosted record of the owner session.
- * @returns the bindings and trigger of the new worker.
+ * @returns the default chat and optional trigger of the new worker.
  */
 export type ImTaskPlacer = (request: ImTaskStart, owner: ImSessionRecord) => Promise<ImTaskPlacement> | ImTaskPlacement
 
@@ -141,8 +141,8 @@ export interface ImTasks {
   note(worker: SessionId | string, note: string): Promise<ImTask>
   /** Update the worker's self-profile without injecting a notice into owner sessions. */
   describe(worker: SessionId | string, profile: ImTaskDescribe): Promise<ImTask>
-  /** Move a task's worker to new IM bindings and update its home chat. */
-  relocate(worker: SessionId | string, bindings: ImBinding[]): Promise<ImTask>
+  /** Move a task's worker to a new default chat and update its stored chat. */
+  relocate(worker: SessionId | string, chat: ImChatKey): Promise<ImTask>
   /** Deliver messages to a task's worker as follow-ups, once per message key, presented with `options.header`. */
   deliver(id: number, messages: readonly ImMessage[], options?: ImTaskDelivery): Promise<ImTask>
   /** Register the placer of one owner name; returns its disposer. */

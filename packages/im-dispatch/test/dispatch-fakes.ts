@@ -1,19 +1,19 @@
 /**
- * Fakes of the harness services the dispatch strategy runs over: an IM host with a message store, hosted session
- * records and a delivery log; a task service with the slim `ImTasks` contract (explicit placement, `deliver`); an
- * in-memory storage-domain facility that re-parses stored records on every open; and a tool registry that checks
- * every returned value against the tool's declared output schema, as the real registry does.
+ * Fakes of the harness services the dispatch strategy runs over: an IM host with a message store, first-class chats
+ * (including derived thread chats), `im/resolve-chat` waterfall, `sendMarkdown`, hosted session records and delivery
+ * logs; a task service with the single-chat `ImTasks` contract; an in-memory storage-domain facility that re-parses
+ * stored records on every open; and a tool registry that checks every returned value against its output schema.
  */
 import type {
-  AgentLike, ContentBlockLike, DispatchIm, DomainLike, DomainSpecLike, ImBindingLike, ImDeliveryLike, ImHostedRecord,
-  ImOutcomeLike, ImSendOptionsLike, ImSendResultLike, ImSessionSpecLike, ImStoredMessage, ImTaskDescribeLike, ImTaskLike,
-  ImTaskStartLike, ImTasksLike, KvTableLike, LlmCallConfigLike, LlmGenerateOptionsLike, LlmServiceLike, Logger,
-  StorageDomainLike, ToolDefinitionLike, ToolsLike,
+  AgentLike, ChatRefLike, ContentBlockLike, DispatchIm, DomainLike, DomainSpecLike, ImChatLike, ImDeliveryLike,
+  ImHostedRecord, ImOutcomeLike, ImResolveChatRequestLike, ImSendOptionsLike, ImSendResultLike, ImSessionSpecLike,
+  ImStoredMessage, ImTaskDescribeLike, ImTaskLike, ImTaskStartLike, ImTasksLike, KvTableLike, LlmCallConfigLike,
+  LlmGenerateOptionsLike, LlmServiceLike, Logger, StorageDomainLike, ToolDefinitionLike, ToolsLike,
 } from '../src/types.ts'
 import { ChronicleService, EphemeralTracker } from '../src/chronicle/index.ts'
-import { DispatchHost, DISPATCHER_CHAT_PREFIX, DISPATCHER_TOPIC_PREFIX, type DispatchConfig } from '../src/index.ts'
+import { DispatchHost, DISPATCHER_CHAT_PREFIX, type DispatchConfig } from '../src/index.ts'
 import { DispatchConfig as DispatchConfigSchema } from '../src/config.ts'
-import { ImError } from '../src/im.ts'
+import { ImError, splitKey } from '../src/im.ts'
 import { applyTools } from '../src/tools.ts'
 import { validate } from '../src/schema.ts'
 
@@ -23,6 +23,24 @@ export const OTHER_KEY = `${BOT}|other`
 
 /** The composition every dispatch session of these tests runs. */
 export const COMPOSITION = { agentPreset: 'im', provider: 'fake', model: 'scripted', cwd: process.cwd() }
+
+/** Build a first-class child Thread Chat under `parent`. */
+export function threadChatOf(parent: ImChatLike, rootMessageId: string): ImChatLike {
+  const childId = `${parent.ref.id}#${rootMessageId}`
+  return {
+    key: `${parent.bot}|${childId}`,
+    bot: parent.bot,
+    ref: {
+      id: childId,
+      type: 'thread',
+      parent: { ...parent.ref },
+      rootMessageId,
+    },
+    parent: parent.key,
+    rootMessage: `${parent.bot}|${rootMessageId}`,
+    source: parent.source,
+  }
+}
 
 /** One logged delivery of a fake session. */
 export interface Logged {
@@ -47,39 +65,157 @@ function textOf(content: ImDeliveryLike['content']): string {
   }).join('\n')
 }
 
-/** The IM host: a message store, hosted records and every session's delivery log. */
+export type ResolveChatHandler = (
+  request: ImResolveChatRequestLike,
+  next: () => Promise<ImChatLike>,
+) => Promise<ImChatLike>
+
+/** The IM host: message store, chat registry, `threadChat`, `resolveChat`, `sendMarkdown`, hosted sessions and logs. */
 export class FakeIm implements DispatchIm {
+  readonly chats = new Map<string, ImChatLike>()
+  readonly readOnlyChats = new Set<string>()
   readonly messages = new Map<string, ImStoredMessage[]>()
   readonly records = new Map<string, ImHostedRecord>()
   readonly logs = new Map<string, Logged[]>()
   readonly triggers = new Map<string, ImStoredMessage>()
-  readonly sent: Array<{ chat: string; content: unknown; options?: ImSendOptionsLike; key: string }> = []
+  readonly sent: Array<{
+    via: 'send' | 'sendMarkdown'
+    chat: string
+    content?: unknown
+    text?: string
+    options?: ImSendOptionsLike
+    key: string
+  }> = []
   /** Optional listener invoked whenever a message enters the store (inbound or outbound). */
   onStored?: (message: ImStoredMessage) => void
   /** Replacement of `sessions.deliver`, for failure tests. */
   failDeliver: Error | undefined
   /** Replacement of `format`, for failure tests. */
   failFormat: Error | undefined
+  /** Optional custom `bot()` lookup for tests. */
+  bot?: DispatchIm['bot']
+  private readonly resolveHandlers: ResolveChatHandler[] = []
   private sequence = 0
 
+  /** Register an `im/resolve-chat` waterfall handler (runs outermost-first, before default boundary). */
+  onResolveChat(handler: ResolveChatHandler): () => void {
+    this.resolveHandlers.push(handler)
+    return () => {
+      const idx = this.resolveHandlers.indexOf(handler)
+      if (idx >= 0) this.resolveHandlers.splice(idx, 1)
+    }
+  }
+
+  chat = (key: string): ImChatLike | undefined => this.chats.get(key)
+
+  registerChat(chat: ImChatLike): ImChatLike {
+    if (chat.ref.type === 'thread' && chat.parent !== undefined && !this.chats.has(chat.parent)) {
+      const parentRef: ChatRefLike = chat.ref.parent ?? { id: splitKey(chat.parent).id, type: 'group' }
+      this.chats.set(chat.parent, {
+        key: chat.parent,
+        bot: chat.bot,
+        ref: { ...parentRef },
+        source: chat.source,
+      })
+    }
+    this.chats.set(chat.key, chat)
+    return chat
+  }
+
+  threadChat = async (parent: string, rootMessage: string): Promise<ImChatLike | undefined> => {
+    const parentChat = this.chats.get(parent)
+    if (parentChat === undefined) {
+      throw new ImError('access', `Chat ${parent} is not admitted to IM.`)
+    }
+    if (parentChat.ref.type === 'thread') {
+      throw new ImError('access', `Cannot create a child thread chat under thread chat ${parent}.`)
+    }
+    if (parentChat.ref.type === 'direct' || parentChat.ref.type === 'private') return undefined
+    const platform = parentChat.bot.split(':')[0]?.toLowerCase() ?? ''
+    if (platform === 'qq' || platform === 'onebot' || platform === 'chronocat') return undefined
+    const rootId = rootMessage.includes('|') ? splitKey(rootMessage).id : rootMessage.trim()
+    if (!rootId) throw new ImError('access', 'Thread root message id must not be empty.')
+    const child = threadChatOf(parentChat, rootId)
+    this.chats.set(child.key, child)
+    return child
+  }
+
+  resolveChat = async (request: ImResolveChatRequestLike): Promise<ImChatLike> => {
+    const defaultBoundary = async (): Promise<ImChatLike> => {
+      if (request.requested === undefined) {
+        if (request.session.chat === undefined) {
+          throw new ImError('access', 'This session has no default chat.')
+        }
+        const chat = this.chats.get(request.session.chat)
+        if (chat === undefined) {
+          throw new ImError('access', `Chat ${request.session.chat} is not admitted to IM.`)
+        }
+        return chat
+      }
+      const trimmed = request.requested.trim()
+      const preferredBot = request.session.chat === undefined ? undefined : splitKey(request.session.chat).bot
+      let candidate = this.chats.get(trimmed)
+      if (candidate === undefined && !trimmed.includes('|')) {
+        if (preferredBot !== undefined) candidate = this.chats.get(`${preferredBot}|${trimmed}`)
+        if (candidate === undefined) {
+          const matches = [...this.chats.values()].filter(chat => chat.ref.id === trimmed)
+          if (matches.length === 1) candidate = matches[0]
+        }
+      }
+      if (candidate === undefined) {
+        throw new ImError('access', `Unknown chat ${request.requested}.`)
+      }
+      const allowed = candidate.key === request.session.chat
+        || (candidate.parent !== undefined && candidate.parent === request.session.chat)
+      if (!allowed) {
+        throw new ImError('access', `This session may not access chat ${candidate.key}.`)
+      }
+      return candidate
+    }
+
+    let index = 0
+    const runNext = async (): Promise<ImChatLike> => {
+      const handler = this.resolveHandlers[index++]
+      if (handler === undefined) return await defaultBoundary()
+      return await handler(request, runNext)
+    }
+
+    const resolved = await runNext()
+    if (!this.chats.has(resolved.key)) {
+      throw new ImError('access', `Chat ${resolved.key} is not admitted to IM.`)
+    }
+    if ((request.kind === 'write' || request.kind === 'output') && this.readOnlyChats.has(resolved.key)) {
+      throw new ImError('access', `Chat ${resolved.key} is read-only.`)
+    }
+    return resolved
+  }
+
   send = async (chat: string, content: unknown, options?: ImSendOptionsLike): Promise<ImSendResultLike> => {
-    const rawText = typeof content === 'object' && content !== null && 'type' in content && (content as { type: string }).type === 'markdown'
-      ? String((content as { attrs?: { content?: unknown } }).attrs?.content ?? '')
-      : JSON.stringify(content)
-    const threadId = typeof options?.thread === 'string'
-      ? options.thread
-      : options?.thread === true && options.quote !== undefined
-        ? (this.history.get(options.quote)?.thread?.id ?? `omt-auto-${this.sequence + 1}`)
-        : undefined
+    const rawText = JSON.stringify(content)
+    const chatObj = this.chats.get(chat)
     const stored = this.store(rawText, {
       chatKey: chat,
+      ...chatObj === undefined ? {} : { chat: chatObj },
       sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
       addressed: false,
       mentions: { self: false, all: false, users: [] },
       ...options?.quote === undefined ? {} : { quote: { key: options.quote } },
-      ...threadId === undefined ? {} : { thread: { id: threadId, ...options?.quote === undefined ? {} : { root: options.quote.split('|')[1] } } },
     })
-    this.sent.push({ chat, content, options, key: stored.key })
+    this.sent.push({ via: 'send', chat, content, options, key: stored.key })
+    return { status: 'confirmed', handle: { id: stored.key }, message: stored }
+  }
+
+  sendMarkdown = async (chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike> => {
+    const chatObj = this.chats.get(chat)
+    const stored = this.store(text, {
+      chatKey: chat,
+      ...chatObj === undefined ? {} : { chat: chatObj },
+      sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
+      addressed: false,
+      mentions: { self: false, all: false, users: [] },
+      ...options?.quote === undefined ? {} : { quote: { key: options.quote } },
+    })
+    this.sent.push({ via: 'sendMarkdown', chat, text, options, key: stored.key })
     return { status: 'confirmed', handle: { id: stored.key }, message: stored }
   }
 
@@ -96,11 +232,14 @@ export class FakeIm implements DispatchIm {
       return this.records.get(keyOrId) ?? [...this.records.values()].find(record => record.sessionId === keyOrId)
     },
     list: (): ImHostedRecord[] => [...this.records.values()],
-    bind: (target: string, bindings: ImBindingLike[]): Promise<void> => {
+    forChat: (chat: string): ImHostedRecord[] => [...this.records.values()].filter(record => record.chat === chat),
+    setChat: (target: string, chat: string | undefined): Promise<ImHostedRecord> => {
       const record = this.sessions.get(target)
       if (record === undefined) throw new ImError('access', `no session ${target}`)
-      this.records.set(record.key, { ...record, bindings })
-      return Promise.resolve()
+      const { chat: _old, ...rest } = record
+      const updated: ImHostedRecord = { ...rest, ...chat === undefined ? {} : { chat } }
+      this.records.set(record.key, updated)
+      return Promise.resolve(updated)
     },
     deliver: async (target: string, delivery: ImDeliveryLike): Promise<void> => {
       if (this.failDeliver !== undefined) throw this.failDeliver
@@ -154,14 +293,25 @@ export class FakeIm implements DispatchIm {
    * @returns the stored message.
    */
   store(text: string, patch: Partial<ImStoredMessage> & { chatKey?: string } = {}): ImStoredMessage {
-    const { chatKey = CHAT_KEY, ...rest } = patch
+    const { chatKey: rawChatKey, chat: explicitChat, ...rest } = patch
+    const chatKey = explicitChat?.key ?? rawChatKey ?? CHAT_KEY
+    const { bot, id: chatPlatformId } = splitKey(chatKey)
+    const resolvedBot = explicitChat?.bot ?? (bot || BOT)
+    const chat: ImChatLike = explicitChat ?? this.chats.get(chatKey) ?? {
+      key: chatKey,
+      bot: resolvedBot,
+      ref: { id: chatPlatformId, type: 'group' },
+      source: 'team',
+    }
+    this.registerChat(chat)
+
     const list = this.messages.get(chatKey) ?? []
     this.messages.set(chatKey, list)
     const id = `m-${++this.sequence}`
     const message: ImStoredMessage = {
-      key: `${BOT}|${id}`,
+      key: `${resolvedBot}|${id}`,
       seq: list.length + 1,
-      chat: { key: chatKey, bot: BOT, ref: { id: chatKey.slice(BOT.length + 1), type: 'group' }, source: 'team' },
+      chat,
       sender: { id: 'user-1', name: 'User', self: false },
       content: { type: 'message', attrs: {}, children: [{ type: 'text', attrs: { content: text }, children: [] }] },
       text,
@@ -186,7 +336,7 @@ export class FakeIm implements DispatchIm {
   }
 }
 
-/** The task service with the slim contract: placement decides the worker's bindings, `deliver` hands messages over. */
+/** The task service with the single-chat contract: placement sets `chat`, `deliver` hands messages over. */
 export class FakeTasks implements ImTasksLike {
   readonly tasks = new Map<number, ImTaskLike & { key?: string }>()
   readonly starts: ImTaskStartLike[] = []
@@ -213,11 +363,12 @@ export class FakeTasks implements ImTasksLike {
     const input = request.extraContent !== undefined && request.extraContent.length > 0
       ? [...baseInput, ...request.extraContent]
       : baseInput
-    const bindings = request.placement?.bindings ?? owner.bindings.map(binding => ({ ...binding }))
-    const home = bindings.find(binding => binding.home === true) ?? bindings[0]
-    if (home === undefined) throw new ImError('configuration', 'A task placement must bind the worker to at least one chat.')
+    const chat = request.placement?.chat ?? this.im.sessions.trigger(owner.sessionId)?.chat.key ?? owner.chat
+    if (chat === undefined) {
+      throw new ImError('access', 'This session is bound to no chat; give the task a placement.')
+    }
     const record = await this.im.sessions.ensure({
-      key: `task:${id}`, owner: 'session-tasks', composition: request.worker ?? owner.composition, bindings,
+      key: `task:${id}`, owner: 'session-tasks', composition: request.worker ?? owner.composition, chat,
       parent: owner.sessionId, ...request.output === undefined ? {} : { output: request.output },
     })
     const task: ImTaskLike & { key?: string } = {
@@ -226,7 +377,7 @@ export class FakeTasks implements ImTasksLike {
       session: record.sessionId,
       owner: owner.sessionId,
       ownerKind: owner.owner,
-      chat: home.chat,
+      chat,
       createdAt: 1,
       updatedAt: 1,
       ...request.meta === undefined ? {} : { meta: request.meta },
@@ -346,7 +497,9 @@ export class FakeStorage implements StorageDomainLike {
     for (const [name, table] of Object.entries(spec.tables)) {
       const stored = medium.tables.get(name) ?? new Map<string, unknown>()
       medium.tables.set(name, stored)
-      for (const value of stored.values()) table.valueSchema.parse(value)
+      for (const [key, value] of stored.entries()) {
+        stored.set(key, table.valueSchema.parse(value))
+      }
     }
     if (medium.global !== null) spec.global?.schema.parse(medium.global)
     const table = (name: string): KvTableLike<unknown> => {
@@ -470,10 +623,10 @@ export interface Harness {
   receive(text: string, patch?: Partial<ImStoredMessage> & { chatKey?: string }): Promise<ImStoredMessage>
   /** An agent of one session (id or key). */
   agent(session: string): AgentLike
-  /** The router record for `chatKey` (or `threadId` in topic chats), defaulting to `CHAT_KEY`. */
-  dispatcher(chatKey?: string, threadId?: string): ImHostedRecord
-  /** Alias for `dispatcher(chatKey, threadId)`. */
-  router(chatKey?: string, threadId?: string): ImHostedRecord
+  /** The router record for `chatKey`, defaulting to `CHAT_KEY`. */
+  dispatcher(chatKey?: string): ImHostedRecord
+  /** Alias for `dispatcher(chatKey)`. */
+  router(chatKey?: string): ImHostedRecord
   /** The worker agent of one task. */
   worker(id: number): AgentLike
 }
@@ -509,8 +662,8 @@ export function boot(
     ephemeral,
   })
   const host = new DispatchHost({ im, tasks, storage, logger, config, chronicle, ephemeral })
+  im.onResolveChat((req, next) => host.resolveChat(req, next))
   im.onStored = (message) => {
-    host.onStored(message)
     chronicle.onStored(message)
   }
   tasks.onTaskStarted = (task) => {
@@ -518,10 +671,8 @@ export function boot(
   }
   applyTools(tools, host, config)
   const outcomes = new Map<string, ImOutcomeLike>()
-  const routerOf = (chatKey = CHAT_KEY, threadId?: string): ImHostedRecord => {
-    const key = threadId === undefined
-      ? `${DISPATCHER_CHAT_PREFIX}${chatKey}`
-      : `${DISPATCHER_TOPIC_PREFIX}${chatKey}:${threadId}`
+  const routerOf = (chatKey = CHAT_KEY): ImHostedRecord => {
+    const key = `${DISPATCHER_CHAT_PREFIX}${chatKey}`
     const record = im.sessions.get(key)
     if (record === undefined) throw new Error(`no router session was opened for ${key}`)
     return record

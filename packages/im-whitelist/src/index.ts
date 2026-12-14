@@ -9,7 +9,7 @@
  * @module dsh-im-whitelist
  */
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { ImMessageEvent, ImOutcome } from '@deepseek-ai/dsh-im'
+import type { ImChat, ImChatKey, ImMessageEvent, ImOutcome } from '@deepseek-ai/dsh-im'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import { Config } from './config.ts'
 import { ImWhitelistHost } from './host.ts'
@@ -69,6 +69,10 @@ export class ImWhitelistService extends Service {
 
   isWhitelisted(chatKey: string): boolean {
     return this.host.isWhitelisted(chatKey)
+  }
+
+  isChatAllowed(chat: ImChat | ImChatKey): boolean {
+    return this.host.isChatAllowed(chat)
   }
 
   isAdmin(userId: string): boolean {

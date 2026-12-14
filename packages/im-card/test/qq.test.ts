@@ -270,3 +270,53 @@ test('QQ: PromptForm falls back to buttons with a keyboard, and to a reply templ
   assert.deepEqual(buttonsOf(bare.sent[0]!.content), [], 'a reply template has no buttons')
   await plain.dispose()
 })
+
+test('QQ: enabled handler-less buttons are refused on rehearse/publish, and legacy inert clicks never duplicate cards', async () => {
+  const h = harness()
+  const service = new CardService(h.ctx, h.im, config)
+  await service.open()
+  const INERT_CARD = `export default () => <message>
+    <p>准备好了，你点一下我就付</p>
+    <button-group width="fill">
+      <button data="order-chuanmeizi">就这个，付款</button>
+    </button-group>
+  </message>`
+  // Even when typecheck is skipped (e.g. publishInline({ typecheck: false }) or JS), rehearse and publish reject it.
+  const bundle = await bundleCard({ inline: INERT_CARD, cwd: '/w' }, read, { ...LIMITS, typecheck: false })
+  await assert.rejects(
+    service.rehearse({ bundle, props: {}, chat: CHAT as any }),
+    /has no onClick handler/,
+  )
+  await assert.rejects(
+    service.publish({ bundle, props: {}, session: 'im-s1' as any, chat: CHAT as any }),
+    /has no onClick handler/,
+  )
+
+  // A legacy stored card (published before this guard existed) with inert buttons must NOT resend identical copies when clicked.
+  const legacyId = 'legacyInert'
+  const table = (service as any).table()
+  await table.put(legacyId, {
+    id: legacyId,
+    session: 'im-s1',
+    chat: CHAT,
+    placement: { kind: 'message' },
+    bundle,
+    props: {},
+    closed: false,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    platform: { name: 'qq', edit: false, buttons: true, forms: false, toast: false },
+    message: 'qm_legacy_1',
+    bot: 'qq:test',
+    mode: 'markdown',
+    partKind: 'message',
+    sentAt: Date.now(),
+  })
+  const click = qqClick('dsh', 'qm_legacy_1', 'e_inert')
+  Object.assign(click, { data: `${CARD_BUTTON_PREFIX}${legacyId}:inert:order-chuanmeizi` })
+  h.emit('im/button', click)
+  await wait(300)
+  assert.equal(h.resent.length, 0, 'clicking an inert button on a legacy QQ card must not resend a duplicate card')
+  assert.deepEqual(h.deleted, [], 'clicking an inert button must not recall the card message')
+  await service.dispose()
+})

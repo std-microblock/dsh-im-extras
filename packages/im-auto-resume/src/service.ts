@@ -97,8 +97,7 @@ export class ImAutoResumeService {
     const sessionId = activity.session.sessionId
     if (change === 'start') {
       this.continued.add(sessionId)
-      const chat = activity.trigger?.chat.key
-        ?? activity.session.bindings.find(binding => binding.home === true && binding.writable)?.chat
+      const chat = activity.session.chat ?? activity.trigger?.chat.key
       const marker: RunningMarker = {
         sessionId,
         ...chat === undefined ? {} : { chat },

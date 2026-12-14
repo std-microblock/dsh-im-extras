@@ -179,15 +179,19 @@ export class StickerHost {
   }
 
   /**
-   * The automatic-sticker settings of one chat.
+   * The automatic-sticker settings of one chat (inheriting per-chat overrides and chat rules from `info.parent` when
+   * `chat` is a child thread chat).
    * @param chat - the chat key.
    * @returns the effective settings.
    */
   autoOf(chat: string): AutoConfig {
     const info = this.deps.im.chat(chat as ImChatKey)
+    const parent = info?.parent
     const override = this.deps.library.override(chat)
+      ?? (parent === undefined ? undefined : this.deps.library.override(parent))
     return autoFor(this.deps.library.effectiveConfig(), {
       chat,
+      ...parent === undefined ? {} : { parent },
       source: info?.source,
       bot: info?.bot ?? (chat.includes('|') ? chat.slice(0, chat.indexOf('|')) : undefined),
     }, override === undefined ? undefined : {

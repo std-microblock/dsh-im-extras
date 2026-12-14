@@ -144,7 +144,7 @@ test('withPageLink relocates the stop button into the collapsible panel and rend
   let claimed = false
   const msg: StreamingMessageLike = {
     activity: {
-      session: { sessionId: SESSION, key: 'task:530', owner: 'task', bindings: [] },
+      session: { sessionId: SESSION, key: 'task:530', owner: 'task', chat: CHAT },
       turn: 1,
       status: 'running',
     },
@@ -242,7 +242,7 @@ test('withPageLink suppresses interactive stop controls while host is restarting
   let claimed = false
   const msg: StreamingMessageLike = {
     activity: {
-      session: { sessionId: SESSION, key: 'task:530', owner: 'task', bindings: [] },
+      session: { sessionId: SESSION, key: 'task:530', owner: 'task', chat: CHAT },
       turn: 1,
       status: 'cancelled',
       disposed: true,
@@ -282,18 +282,37 @@ test('SessionStatusTracker aggregates live jobs, subagents, projections, schedul
     ['sub-1', { id: 'sub-1' }],
   ])
 
+  const THREAD_CHAT = 'lark:cli_test|omt_thread_1'
+  const THREAD_SESSION = 'im-thread-1'
+
   const tracker = new SessionStatusTracker({
     im: {
       sessions: {
-        get: (id) => id === SESSION
-          ? {
-            sessionId: SESSION,
-            key: 'task:530',
-            owner: 'task',
-            bindings: [{ chat: CHAT, writable: true, home: true }],
-            composition: { agentPreset: 'worker', cwd: '/work', provider: 'deepseek', model: 'deepseek-flash' },
+        get: (id) => {
+          if (id === SESSION) {
+            return {
+              sessionId: SESSION,
+              key: 'task:530',
+              owner: 'task',
+              chat: CHAT,
+              composition: { agentPreset: 'worker', cwd: '/work', provider: 'deepseek', model: 'deepseek-flash' },
+            }
           }
-          : undefined,
+          if (id === THREAD_SESSION) {
+            return {
+              sessionId: THREAD_SESSION,
+              key: 'task:531',
+              owner: 'task',
+              chat: THREAD_CHAT,
+            }
+          }
+          return undefined
+        },
+      },
+      chat: (key) => {
+        if (key === CHAT) return { key: CHAT }
+        if (key === THREAD_CHAT) return { key: THREAD_CHAT, parent: CHAT }
+        return undefined
       },
     },
     jobs: () => ({
@@ -427,6 +446,18 @@ test('SessionStatusTracker aggregates live jobs, subagents, projections, schedul
   // Wrong chat is rejected.
   const wrongChat = await click(JOB_KILL_BUTTON_ID, { session: SESSION, owner: SESSION, jobId: 'bash-1' }, 'ou_owner', 'lark:other|oc_2')
   assert.equal((wrongChat.toasts[0] as any)?.toast?.type, 'warning')
+  assert.equal(killedJobs.length, 0)
+
+  // Parent chat is allowed for a session whose chat is a child thread chat.
+  const fromParentChat = await click(JOB_KILL_BUTTON_ID, { session: THREAD_SESSION, owner: THREAD_SESSION, jobId: 'bash-thread' }, 'ou_owner', CHAT)
+  assert.equal((fromParentChat.toasts[0] as any)?.toast?.type, 'success')
+  assert.equal(killedJobs.length, 1)
+  assert.equal(killedJobs[0]!.id, 'bash-thread')
+  killedJobs.length = 0
+
+  // Unrelated chat is rejected for a thread-chat session too.
+  const wrongForThread = await click(JOB_KILL_BUTTON_ID, { session: THREAD_SESSION, owner: THREAD_SESSION, jobId: 'bash-thread' }, 'ou_owner', 'lark:other|oc_2')
+  assert.equal((wrongForThread.toasts[0] as any)?.toast?.type, 'warning')
   assert.equal(killedJobs.length, 0)
 
   // Foreign subagent cannot be stopped from this session's card.

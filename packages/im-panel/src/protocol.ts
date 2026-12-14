@@ -102,14 +102,6 @@ export interface ImPanelRule {
   lastError?: string
 }
 
-/** One chat a hosted session may use. */
-export interface ImPanelBinding {
-  chat: string
-  writable: boolean
-  home: boolean
-  thread?: string
-}
-
 /** One hosted session. */
 export interface ImPanelSession {
   sessionId: string
@@ -123,7 +115,10 @@ export interface ImPanelSession {
   generation: number
   createdAt: number
   lastActiveAt: number
-  bindings: readonly ImPanelBinding[]
+  /** Default target chat key of the session. */
+  chat?: string
+  /** Enclosing parent chat key when `chat` is a thread chat. */
+  parentChat?: string
   auth?: ImPanelSessionAuth
 }
 
@@ -209,6 +204,7 @@ export interface ImPanelChatPatch {
 export type ImPanelCommand =
   | { readonly action: 'task-stop'; readonly id: number }
   | { readonly action: 'session-stop'; readonly sessionId: string }
+  | { readonly action: 'session-reset'; readonly sessionId: string }
   | { readonly action: 'session-unlock'; readonly sessionId: string }
   | { readonly action: 'rule-add'; readonly task: number; readonly match: string; readonly mode: 'copy' | 'cut'; readonly note?: string }
   | { readonly action: 'rule-update'; readonly id: number; readonly task: number; readonly match?: string; readonly mode?: 'copy' | 'cut'; readonly note?: string }

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DISPATCHER_CHAT_PREFIX, DispatchHost } from '../src/index.ts'
 import type { ChatRefLike, ImStoredMessage } from '../src/types.ts'
-import { BOT, CHAT_KEY, boot, quiet } from './dispatch-fakes.ts'
+import { BOT, CHAT_KEY, boot, quiet, threadChatOf } from './dispatch-fakes.ts'
 
 test('replying to a stored bot message without @bot wakes the router and sets im.at_me', async () => {
   const harness = boot({ autoThread: false })
@@ -185,28 +185,30 @@ test('a cut thread rule intercepts reply-to-bot without duplicating to dispatche
     return { message, outcome }
   }
 
+  const groupChat = { key: CHAT_KEY, bot: BOT, ref: { id: 'chat', type: 'group' }, source: 'team' }
+  const thrChat = threadChatOf(groupChat, 'thr_1')
   const { message: opening } = await receive('owner start', {
-    thread: { id: 'thr_1' },
+    chat: thrChat,
     sender: { id: 'user-1', name: 'Alice', self: false },
   })
-  const main = base.agent(base.router().sessionId)
+  const main = base.agent(base.router(thrChat.key).sessionId)
   const task = await host.startTask(main, { title: 'Exclusive reply', messages: [opening.key] }, 'start-1')
   exclusiveSession = task.session
   const worker = base.worker(task.id)
-  await host.addRule(worker, { match: 'im.thread_id === "thr_1"', mode: 'cut' })
+  await host.addRule(worker, { match: 'im.root_id === "thr_1"', mode: 'cut' })
 
   const botMsg = imWithSend.store('bot status', quiet({
-    thread: { id: 'thr_1' },
+    chat: thrChat,
     sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
   }))
 
-  const dispatcherId = base.router().sessionId
+  const dispatcherId = base.router(thrChat.key).sessionId
   const dispatcherBefore = imWithSend.texts(dispatcherId).length
   const workerBefore = imWithSend.texts(task.session).length
 
   // Authorized owner replying to the bot inside the subscribed thread reaches the task alone.
   const ownerReply = await receive('owner reply to bot', quiet({
-    thread: { id: 'thr_1' },
+    chat: thrChat,
     quote: { key: botMsg.key },
     sender: { id: 'user-1', name: 'Alice', self: false },
   }))
@@ -216,7 +218,7 @@ test('a cut thread rule intercepts reply-to-bot without duplicating to dispatche
 
   // Unauthorized user replying to the bot without @bot still gets the exclusivity refusal reply.
   const bobReply = await receive('bob reply to bot', quiet({
-    thread: { id: 'thr_1' },
+    chat: thrChat,
     quote: { key: botMsg.key },
     sender: { id: 'user-2', name: 'Bob', self: false },
   }))

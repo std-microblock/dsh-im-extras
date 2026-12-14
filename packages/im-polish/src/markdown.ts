@@ -1,48 +1,76 @@
 /**
- * Whether one outgoing text really is markdown, or only prose that happens to travel in a `<markdown>` element.
+ * Exact GFM Markdown AST inspection for `dsh-im-polish`, powered by `ctx.im.markdown.parse`.
  *
- * A send tool publishes text as a `<markdown>` element either way, but that element promises nothing: the IM host
- * picks the cheapest platform mode that renders the content, and the text mode of every adapter renders plain
- * paragraphs (and plain `<text>`) natively. A bot that writes three plain sentences into `<markdown>` therefore still
- * reaches the chat as one ordinary text bubble — the markdown mode is what a heading, a list, a fence, a table, inline
- * code, emphasis or a link target drags in, because the text mode has no handler for those.
+ * A send tool publishes text through `ctx.im.sendMarkdown`, where the IM host picks the cheapest platform mode that
+ * renders the parsed Satori element tree. Plain paragraphs (`<p>`, `<text>`, `<br>`) render natively as a single plain
+ * text bubble, whereas any richer element (`<b>`, `<i>`, `<s>`, `<u>`, `<code>`, `<pre>`, `<a>`, `<img>`, `<h1>`..`<h6>`,
+ * `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<table>`, `<hr>`, `<details>`, `<span>`, `<small>`, `<at>`, `<emoji>`,
+ * `<channel>`, etc.) activates rich/markdown rendering.
  *
- * That is the distinction the length guard needs: a text bubble that grew past `limits.maxTextChars` may not go out as
- * a wall of chat text, while the same words laid out as markdown are a document the reader expects to be long.
- *
- * The test is by inspection of the source (no markdown parser here: the extras must not depend on the harness's
- * markdown package). It is deliberately generous — a false `false` only asks the agent to shorten a message, while a
- * false `true` would let a wall of text through — so it looks for the constructs the text mode cannot show.
+ * This distinction powers three polish guards without fragile regex heuristics:
+ * 1. The plain-text bubble length guard (`limits.maxTextChars`): refuses long plain text bubbles while letting real
+ *    markdown documents through.
+ * 2. Code/table skip: skips LLM wording polish when the parsed AST contains `<pre>` or `<table>`.
+ * 3. Plain-text rich-element guard: rejects any LLM rewrite that introduces rich elements into an originally plain draft.
  *
  * @module dsh-im-polish/markdown
  */
+import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
+import type { ImMarkdownApi, ImParsedMarkdown } from '@deepseek-ai/dsh-im'
 
-/** The constructs a text-only renderer has no handler for. */
-const MARKDOWN = [
-  /^[ \t]*```/m, // fenced code block
-  /^[ \t]*~~~[^\n]*$/m, // fenced code block, tilde style
-  /^[ \t]{0,3}#{1,6}[ \t]/m, // ATX heading
-  /^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+\S/m, // list item
-  /^[ \t]{0,3}>/m, // block quote
-  /^[ \t]{0,3}\|.*\|[ \t]*$/m, // table row
-  /^[ \t]{0,3}(?:[*-][ \t]*){3,}$/m, // thematic break
-  /^[ \t]{0,3}(?:_[ \t]*){3,}$/m, // thematic break, underscores
-  /`[^`\n]+`/, // inline code
-  /\*\*[^\s*][^*\n]*\*\*/, // strong
-  /__[^\s_][^_\n]*__/, // strong, underscores
-  /!?\[[^\]\n]+\]\([^)\s]+\)/, // link or image target
-] as const
+const PLAIN_ELEMENT_TAGS: ReadonlySet<string> = new Set(['p', 'text', 'br'])
+const CODE_OR_TABLE_TAGS: ReadonlySet<string> = new Set(['pre', 'table'])
+
+/** Either `ctx.im.markdown` or a plain parse function returning parsed elements (useful in unit tests). */
+export type MarkdownParser =
+  | Pick<ImMarkdownApi, 'parse'>
+  | ((source: string) => ImParsedMarkdown | readonly Element[])
 
 /**
- * Whether the platform will render this text as markdown rather than as one plain text bubble.
- * @param source - the text of a `<markdown>` (or plain) element, as the agent wrote it.
- * @returns true when the text carries a construct only a markdown renderer shows as such.
+ * Whether a parsed Satori element tree contains any element other than `'p'`, `'text'`, or `'br'`.
+ * @param elements - parsed block or inline Satori elements.
+ * @returns `true` iff any element in the tree is not `'p'`, `'text'`, or `'br'`.
  */
-export function usesMarkdown(source: string): boolean {
+export function hasRichElements(elements: readonly Element[]): boolean {
+  for (const el of elements) {
+    if (!PLAIN_ELEMENT_TAGS.has(el.type)) return true
+    if (el.children.length > 0 && hasRichElements(el.children)) return true
+  }
+  return false
+}
+
+/**
+ * Whether a parsed Satori element tree contains any `<pre>` code block or `<table>`.
+ * @param elements - parsed block or inline Satori elements.
+ * @returns `true` iff any node in the tree is `'pre'` or `'table'`.
+ */
+export function hasCodeOrTable(elements: readonly Element[]): boolean {
+  for (const el of elements) {
+    if (CODE_OR_TABLE_TAGS.has(el.type)) return true
+    if (el.children.length > 0 && hasCodeOrTable(el.children)) return true
+  }
+  return false
+}
+
+function parseElements(source: string, parser: MarkdownParser): readonly Element[] {
+  const result = typeof parser === 'function' ? parser(source) : parser.parse(source)
+  return Array.isArray(result) ? result : (result as ImParsedMarkdown).elements
+}
+
+/**
+ * Whether GFM markdown `source` parses into any rich Satori element beyond plain `'p'`/`'text'`/`'br'`.
+ * @param source - raw GFM markdown text.
+ * @param parser - `ctx.im.markdown` or a parser function returning elements.
+ * @returns `true` when the text carries any rich markdown/HTML construct.
+ */
+export function hasRichMarkdown(source: string, parser: MarkdownParser): boolean {
   const text = String(source ?? '')
   if (text.trim() === '') return false
-  return MARKDOWN.some(pattern => pattern.test(text))
+  return hasRichElements(parseElements(text, parser))
 }
+
+/** Alias of {@link hasRichMarkdown}. */
+export const usesMarkdown = hasRichMarkdown
 
 /**
  * The sentence the agent reads when its plain text bubble was too long to send.

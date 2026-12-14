@@ -71,7 +71,7 @@ function makeHarness(options: {
     im: {
       sessions: {
         get: (id: string) => (options.sessionExists ?? true) && id === SESSION
-          ? { sessionId: SESSION, bindings: [{ chat: CHAT, home: true, writable: true }] }
+          ? { sessionId: SESSION, chat: CHAT }
           : undefined,
         deliver: async (sessionId: string, delivery: any) => {
           delivered.push({ sessionId, delivery })
@@ -128,7 +128,7 @@ test('keeps marker across graceful disposal and resumes with original trigger on
   const first = makeHarness({ storage, now: () => clock })
   await first.service.start()
   first.emitActivity({
-    session: { sessionId: SESSION, bindings: [{ chat: CHAT, home: true, writable: true }] },
+    session: { sessionId: SESSION, chat: CHAT },
     turn: 3,
     status: 'running',
     segments: [],
@@ -137,7 +137,7 @@ test('keeps marker across graceful disposal and resumes with original trigger on
     updatedAt: clock,
   }, 'start')
   first.emitActivity({
-    session: { sessionId: SESSION, bindings: [{ chat: CHAT, home: true, writable: true }] },
+    session: { sessionId: SESSION, chat: CHAT },
     turn: 3,
     status: 'cancelled',
     disposed: true,
@@ -148,6 +148,7 @@ test('keeps marker across graceful disposal and resumes with original trigger on
   }, 'end')
   await first.service.dispose()
   assert.equal(storage.tables.get('running')?.has(SESSION), true)
+  assert.equal(storage.tables.get('running')?.get(SESSION)?.chat, CHAT)
 
   // Process 2: boots 5s later, verifies log, and delivers followup with the original trigger.
   clock += 5_000
@@ -173,11 +174,11 @@ test('clears marker on normal completion and does not resume on next start', asy
   const first = makeHarness({ storage })
   await first.service.start()
   first.emitActivity({
-    session: { sessionId: SESSION, bindings: [{ chat: CHAT, home: true, writable: true }] },
+    session: { sessionId: SESSION, chat: CHAT },
     turn: 1, status: 'running', segments: [], startedAt: Date.now(), updatedAt: Date.now(),
   }, 'start')
   first.emitActivity({
-    session: { sessionId: SESSION, bindings: [{ chat: CHAT, home: true, writable: true }] },
+    session: { sessionId: SESSION, chat: CHAT },
     turn: 1, status: 'done', segments: [], startedAt: Date.now(), updatedAt: Date.now(),
   }, 'end')
   await first.service.dispose()

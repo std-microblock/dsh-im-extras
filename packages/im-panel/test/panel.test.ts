@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { CHRONICLE_PATH, ImPanelService, PANEL_PATH, PROMPTS_PATH, TAB_PATH, commandOf } from '../src/index.ts'
+import { CHRONICLE_PATH, ImPanelService, PANEL_PATH, PROMPTS_PATH, TAB_PATH, commandOf, run } from '../src/index.ts'
 
 const ORIGIN = 'http://gui.invalid'
 
@@ -20,16 +20,17 @@ function fakeServices() {
       sessions: [
         {
           sessionId: 'im-router', key: 'dispatch:chat:lark:app|g1', owner: 'dispatch', generation: 1, createdAt: 1,
-          lastActiveAt: 5, bindings: [{ chat: 'lark:app|g1', writable: false, home: true }],
+          lastActiveAt: 5, chat: 'lark:app|g1',
         },
         {
           sessionId: 'im-worker', key: 'task:1', owner: 'task', parent: 'im-router', generation: 1, createdAt: 2,
-          lastActiveAt: 9, bindings: [{ chat: 'lark:app|g1', writable: true, thread: 't1' }],
+          lastActiveAt: 9, chat: 'lark:app|t1',
         },
       ],
       pendingDeliveries: 0,
       pendingMessages: 2,
     }),
+    chat: (key: string) => (key === 'lark:app|t1' ? { key, parent: 'lark:app|g1' } : { key }),
     sessions: { stop: async (target: string) => { stopped.push(target); return true } },
   }
   const tasks = {
@@ -78,12 +79,18 @@ test('the snapshot reads every mounted service and labels routers, workers and c
   const panel = new ImPanelService(ctx)
   const state = await json(await panel.handle(new Request(`${ORIGIN}${PANEL_PATH}`)))
   assert.equal(state.transport.bots[0].platform, 'lark')
+  assert.equal(state.transport.chats, 2)
   assert.deepEqual(state.sessions.map((s: { role: string }) => s.role), ['task', 'router'])
+  assert.equal(state.sessions[0].chat, 'lark:app|t1')
+  assert.equal(state.sessions[0].parentChat, 'lark:app|g1')
+  assert.equal(state.sessions[1].chat, 'lark:app|g1')
+  assert.equal(state.sessions[1].parentChat, undefined)
   assert.equal(state.sessions[1].title, '[群路由] 研发群')
   assert.equal(state.tasks[0].chatName, '研发群')
   assert.equal(state.tasks[0].dispatch, true)
   assert.equal(state.rules[0].errors, 0)
-  assert.equal(state.chats[0].platform, 'lark')
+  assert.ok(state.chats.some((c: { chat: string; platform: string }) => c.chat === 'lark:app|g1' && c.platform === 'lark'))
+  assert.ok(state.chats.some((c: { chat: string; platform: string }) => c.chat === 'lark:app|t1' && c.platform === 'lark'))
   assert.equal(state.dispatch.limits.maxRouterSteps, 5)
   assert.equal(state.chronicle.entries, 1)
   assert.deepEqual(state.notices.filter((n: { level?: string }) => n.level === 'warning'), [])
@@ -280,4 +287,39 @@ test('prompts route inspects and overrides systemPrompt sections and dispatch pr
   const afterReset = await fakeSystemPrompt.assemble() as { sections: { name: string; text: string }[] }
   assert.equal(afterReset.sections.find(s => s.name === 'deployment:persona-prefix')?.text, 'Seed prefix {{model}}')
   assert.equal(afterReset.sections.find(s => s.name === 'im-panel:custom-prompt'), undefined)
+})
+
+test('session-reset resolves the hosted session key and resets it', async () => {
+  const resets: Array<{ key: string; reason: string }> = []
+  let currentId = 'im-router-1'
+  const res = await run({
+    im: {
+      status: () => ({
+        bots: [],
+        sources: [],
+        sessions: [{
+          sessionId: currentId,
+          key: 'dispatch:chat:qq:1|group:g1',
+          owner: 'dispatch',
+          generation: currentId === 'im-router-1' ? 1 : 2,
+          createdAt: 1,
+          lastActiveAt: 2,
+          chat: 'qq:1|group:g1',
+        }],
+        pendingDeliveries: 0,
+        pendingMessages: 0,
+      }),
+      sessions: {
+        reset: async (key, reason) => {
+          resets.push({ key, reason })
+          const oldId = currentId
+          currentId = 'im-router-2'
+          return oldId
+        },
+      },
+    },
+  }, commandOf({ action: 'session-reset', sessionId: 'im-router-1' }))
+  assert.equal(res.ok, true)
+  assert.match(res.text, /im-router-2/)
+  assert.deepEqual(resets, [{ key: 'dispatch:chat:qq:1|group:g1', reason: 'im-panel:reset' }])
 })

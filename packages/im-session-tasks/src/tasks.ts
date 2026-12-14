@@ -3,15 +3,14 @@
  *
  * Contract:
  * - **Workers.** A task's worker is an ordinary hosted session `{ key: 'task:<id>', owner: 'session-tasks', parent:
- *   the owner record, bindings: <placement bindings>, output }`; its composition defaults to the owner's. Everything
- *   the worker does goes through the IM tools and `ctx.im.send`/`stream`, so no worker-specific plumbing lives here
+ *   the owner record, chat: <placement chat>, output }`; its composition defaults to the owner's. Everything the
+ *   worker does goes through the IM tools and `ctx.im.send`/`stream`, so no worker-specific plumbing lives here
  *   beyond the input delivery.
  * - **Placement.** A start names its placement, or the placer registered for the owner record's `owner` name decides
- *   it, or the default applies: the chat of the owner's current trigger (writable as the owner's binding of that chat,
- *   confined to the trigger's thread) with that message as the trigger, else a copy of the owner's home binding and no
- *   trigger. The service publishes nothing itself and routes no inbound message.
+ *   it, or the default applies: the chat of the owner's current trigger with that message as the trigger, else the
+ *   owner's default `chat` and no trigger. The service publishes nothing itself and routes no inbound message.
  * - **Delivery.** The brief reaches the worker as a `steer` whose `trigger` is the placement's trigger, so the
- *   worker's renderer quotes and threads its first answer from it; `deliver` hands messages over as `steer`s
+ *   worker's renderer quotes its first answer from it when in scope; `deliver` hands messages over as `steer`s
  *   deduped by message key; an owner steer arrives as `steer`; the worker's note reaches the owner as `inject`,
  *   which never wakes it.
  * - **Idempotency.** `start` with a known `key` returns the recorded task; every delivery carries a durable id, so a
@@ -21,8 +20,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  ImError, type ImApi, type ImBinding, type ImChatKey, type ImDelivery, type ImMessage, type ImSessionRecord,
-  type ImSessionSpec,
+  ImError, type ImApi, type ImChatKey, type ImDelivery, type ImMessage, type ImSessionRecord, type ImSessionSpec,
 } from '@deepseek-ai/dsh-im'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -76,22 +74,16 @@ function deliveryOf(messages: readonly ImMessage[], header?: string): ImDelivery
  * The placement of a task whose request names none and whose owner name has no placer.
  * @param sessions - the IM session host (its `trigger` names the owner's current message).
  * @param owner - the owner record.
- * @returns the trigger's chat and thread with that trigger, else a copy of the owner's home binding.
- * @throws ImError `access` for an owner without a trigger and without any binding.
+ * @returns the trigger's chat with that trigger, else the owner's default `chat`.
+ * @throws ImError `access` for an owner without a trigger and without a default `chat`.
  */
 export function defaultPlacement(sessions: ImApi['sessions'], owner: ImSessionRecord): ImTaskPlacement {
   const trigger = sessions.trigger?.(owner.sessionId)
-  if (trigger !== undefined) {
-    const chat = trigger.chat.key
-    const writable = owner.bindings.find(entry => entry.chat === chat)?.writable ?? false
-    const thread = trigger.thread?.id
-    return { bindings: [{ chat, writable, home: true, ...thread === undefined ? {} : { thread } }], trigger }
-  }
-  const home = owner.bindings.find(entry => entry.home === true) ?? owner.bindings[0]
-  if (home === undefined) {
+  const chat = trigger?.chat.key ?? owner.chat
+  if (chat === undefined) {
     throw new ImError('access', 'This session is bound to no chat; give the task a placement.')
   }
-  return { bindings: [{ ...home, home: true }] }
+  return { chat, ...trigger === undefined ? {} : { trigger } }
 }
 
 /** Single-process owner of the task registry and of task lifecycle. */
@@ -138,7 +130,7 @@ export class ImTaskHost implements ImTasks {
       const id = this.nextId()
       const input = await this.brief(id, title, request)
       const { placement, chat } = await this.place(request, owner)
-      const record = await this.im.sessions.ensure(workerSpec(placement.bindings, request, owner, id))
+      const record = await this.im.sessions.ensure(workerSpec(chat, request, owner, id))
       const now = Date.now()
       const task: TaskRecord = {
         session: record.sessionId,
@@ -260,26 +252,22 @@ export class ImTaskHost implements ImTasks {
   }
 
   /**
-   * Rebind a task's worker session to new IM bindings (for example moving it to another chat or thread) and update
-   * its stored home chat accordingly.
+   * Move a task's worker session to a new default chat (for example moving it to another chat or thread chat) and
+   * update its stored chat accordingly.
    * @param worker - the worker session id or key.
-   * @param bindings - complete replacement bindings for the worker; must contain at least one chat.
+   * @param chat - replacement default chat key for the worker.
    * @returns the updated task record.
    */
-  async relocate(worker: SessionId | string, bindings: ImBinding[]): Promise<ImTask> {
+  async relocate(worker: SessionId | string, chat: ImChatKey): Promise<ImTask> {
     return await this.serial(async () => {
       const task = this.workerTask(worker, 'Only a task worker can be relocated.')
-      const home = bindings.find(entry => entry.home === true && entry.writable)
-        ?? bindings.find(entry => entry.home === true)
-        ?? bindings.find(entry => entry.writable)
-        ?? bindings[0]
-      if (home === undefined) {
-        throw new ImError('configuration', 'Relocating a task requires at least one chat binding.')
+      if (!chat || !String(chat).trim()) {
+        throw new ImError('configuration', 'Relocating a task requires a chat key.')
       }
-      await this.im.sessions.bind(task.session, bindings)
+      await this.im.sessions.setChat(task.session, chat)
       const updated: TaskRecord = {
         ...task,
-        chat: home.chat,
+        chat,
         updatedAt: Date.now(),
       }
       await this.save(updated)
@@ -336,7 +324,7 @@ export class ImTaskHost implements ImTasks {
 
   /**
    * The placement of a new task — the request's own, else its owner name's placer, else the default — with the
-   * worker's home chat: its `home` binding, else its first.
+   * worker's default chat.
    */
   private async place(
     request: ImTaskStart, owner: ImSessionRecord,
@@ -344,11 +332,10 @@ export class ImTaskHost implements ImTasks {
     const placer = this.placers.get(owner.owner)
     const placement = request.placement
       ?? (placer === undefined ? defaultPlacement(this.im.sessions, owner) : await placer(request, owner))
-    const home = placement.bindings.find(entry => entry.home === true) ?? placement.bindings[0]
-    if (home === undefined) {
-      throw new ImError('configuration', 'A task placement must bind the worker to at least one chat.')
+    if (!placement.chat || !String(placement.chat).trim()) {
+      throw new ImError('configuration', 'A task placement must specify a chat for the worker.')
     }
-    return { placement, chat: home.chat }
+    return { placement, chat: placement.chat }
   }
 
   /** The input the worker of a new task reads first. */
@@ -449,7 +436,7 @@ export class ImTaskHost implements ImTasks {
 
 /** Session spec of one task's worker. */
 function workerSpec(
-  bindings: ImBinding[], request: ImTaskStart, owner: ImSessionRecord, id: number,
+  chat: ImChatKey, request: ImTaskStart, owner: ImSessionRecord, id: number,
 ): ImSessionSpec {
   return {
     key: `task:${id}`,
@@ -457,7 +444,7 @@ function workerSpec(
     composition: request.worker ?? owner.composition,
     parent: owner.sessionId,
     ...request.output === undefined ? {} : { output: request.output },
-    bindings,
+    chat,
     meta: { task: id },
   }
 }

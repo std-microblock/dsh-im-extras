@@ -2,12 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TriggerReactions } from '../src/reaction.ts'
 import type {
-  BotLike, ImActivityLike, ImBindingLike, ImChatLike, ImMessageLike, ImServiceLike, MessageRefLike,
+  BotLike, ImActivityLike, ImChatLike, ImMessageLike, ImServiceLike, MessageRefLike,
 } from '../src/types.ts'
 
 const SESSION = 'im-s1'
 const chat: ImChatLike = { key: 'lark:cli_test|oc_123', bot: 'lark:cli_test', ref: { id: 'oc_123', type: 'group' }, source: 'team' }
-const home: ImBindingLike = { chat: chat.key, writable: true, home: true }
 
 interface Reaction {
   messageId: string
@@ -22,16 +21,17 @@ function turn(options: {
   turn?: number
   trigger?: ImMessageLike
   sessionId?: string
-  bindings?: ImBindingLike[]
+  chat?: string | null
   status?: ImActivityLike['status']
   parent?: string
 } = {}): ImActivityLike {
+  const sessionChat = options.chat === null ? undefined : (options.chat ?? chat.key)
   return {
     session: {
       sessionId: options.sessionId ?? SESSION,
       key: 'task:1',
       owner: 'task',
-      bindings: options.bindings ?? [home],
+      ...sessionChat === undefined ? {} : { chat: sessionChat },
       ...options.parent === undefined ? {} : { parent: options.parent },
     },
     turn: options.turn ?? 1,
@@ -147,14 +147,16 @@ test('only start marks; deltas/tools/end do not', async () => {
   assert.deepEqual(added, [])
 })
 
-test('turns without trigger or without writable binding mark nothing', async () => {
-  const dispatcher: ImBindingLike = { chat: chat.key, writable: false }
+test('turns without trigger mark nothing; sessions without default chat fall back to trigger chat', async () => {
   const { reactions, added } = harness()
   reactions.consider(turn(), 'start')
   reactions.consider(turn({ parent: 'im-owner' }), 'start')
-  reactions.consider(turn({ bindings: [dispatcher], trigger: message('om_1') }), 'start')
   await settled()
   assert.deepEqual(added, [])
+
+  reactions.consider(turn({ chat: null, trigger: message('om_fallback') }), 'start')
+  await settled()
+  assert.deepEqual(added, [{ messageId: 'om_fallback', emoji: 'Typing' }])
 })
 
 test('incapable bot, refused add, and refused remove degrade gracefully', async () => {

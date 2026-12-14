@@ -10,7 +10,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DispatchHost } from '../src/index.ts'
-import { splitKey } from '../src/im.ts'
 import type { ImReactionEventLike, ImStoredMessage, SessionAuthLike } from '../src/types.ts'
 import { boot, quiet } from './dispatch-fakes.ts'
 
@@ -65,6 +64,8 @@ test('reactions by others on bot messages batch for the router, resolve cached u
   // Even under default `replyMode="mention_only"`, a reaction wake may call `router_reply` and quotes the reacted msg.
   const replied = await harness.host.routerReply(harness.agent(routerId), { text: '收到反馈' }, 'call-react-reply')
   assert.equal(replied.status, 'confirmed')
+  assert.equal(harness.im.sent.at(-1)?.via, 'sendMarkdown')
+  assert.equal(harness.im.sent.at(-1)?.options?.session, routerId)
   assert.equal(harness.im.sent.at(-1)?.options?.quote, botMsg.key)
 
   await harness.host.dispose()
@@ -151,7 +152,7 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
     chronicle: base.chronicle,
     ephemeral: base.ephemeral,
   })
-  base.im.onStored = (msg) => { host.onStored(msg) }
+  base.im.onResolveChat((req, next) => host.resolveChat(req, next))
 
   const req = base.im.store('@bot 跑下压测', { sender: { id: 'u-owner', name: 'Owner', self: false } })
   await host.handle({
@@ -168,13 +169,14 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
   await host.configureChat(base.agent(routerId), { wakeMode: 'watch' })
   const task = await host.startTask(base.agent(routerId), { title: '压测任务', messages: [req.key] }, 'call-t1')
   await base.tasks.describe(task.session, { followThread: true })
-  const rootId = splitKey(req.key).id
+  const threadChat = base.im.chat(task.chat)!
+  assert.equal(threadChat.ref.type, 'thread')
+  assert.equal(threadChat.rootMessage, req.key)
   const workerMsg = base.im.store('压测报告已生成，要发布吗？', quiet({
+    chat: threadChat,
     sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
-    thread: { id: 'omt_1', root: rootId },
     quote: { key: req.key },
   }))
-  await wait(10)
 
   const initialWorkerCount = base.im.logs.get(task.session)!.length
   const initialRouterCount = base.im.logs.get(routerId)!.length
@@ -218,8 +220,8 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
     session: task.session,
   }))
   const follow = base.im.store('顺便补一下 P99 数据', quiet({
+    chat: threadChat,
     sender: { id: 'u-owner', name: 'Owner', self: false },
-    thread: { id: 'omt_1', root: rootId },
   }))
   await host.handle({
     message: follow,
@@ -238,7 +240,7 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
   assert.match(merged.text, /emoji="HEART"/)
   assert.equal(merged.delivery.trigger, follow)
 
-  // Once followThread is false, reactions fall back to the router instead of waking the muted worker.
+  // Once followThread is false, reactions fall back to the thread chat's router (inheriting parent wakeMode='watch').
   await base.tasks.describe(task.session, { followThread: false })
   await host.onReaction(reactionEvent(workerMsg, 'QUESTION', {
     id: 'ev-after-mute',
@@ -246,9 +248,9 @@ test('reactions on a task worker message batch to that worker, coalesce with thr
     session: task.session,
   }))
   await wait(70)
+  const threadRouterId = base.router(threadChat.key).sessionId
   assert.equal(base.im.logs.get(task.session)!.length, initialWorkerCount + 2)
-  assert.equal(base.im.logs.get(routerId)!.length, initialRouterCount + 1)
-  assert.match(base.im.logs.get(routerId)!.at(-1)!.text, /emoji="QUESTION"/)
+  assert.match(base.im.logs.get(threadRouterId)!.at(-1)!.text, /emoji="QUESTION"/)
 
   // Multi-message routeToTask with buffered reactions coalesces everything into ONE atomic worker delivery.
   await base.tasks.describe(task.session, { followThread: true })

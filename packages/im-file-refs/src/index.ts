@@ -1,9 +1,10 @@
 /**
  * `dsh-im-file-refs` — Outbound local file reference rewriter for `dsh-im`.
  *
- * Hooks `im/streaming-message` and `im/before-send` so local relative paths and `file://` links
- * emitted by coding agents become clickable artifact URLs, GitHub/GitLab blob/tree URLs pinned to
- * remote commit SHAs, or clean inline code instead of broken links in IM chats.
+ * Hooks `im/publish` so local relative paths and `file://` links inside `<a>` elements emitted
+ * by coding agents (across single sends AND every streaming update/close frame) become clickable
+ * artifact URLs, GitHub/GitLab blob/tree URLs pinned to remote commit SHAs, or clean inline code
+ * instead of broken links in IM chats.
  *
  * @module dsh-im-file-refs
  */
@@ -13,13 +14,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-im'
 import { Config } from './config.ts'
 import {
-  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteContentRefs, rewriteMarkdownRefs,
+  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
   type GitRemoteWeb, type RefRewriteOptions,
 } from './refs.ts'
 
 export { Config }
 export {
-  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteContentRefs, rewriteMarkdownRefs,
+  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
   type GitRemoteWeb, type RefRewriteOptions,
 }
 
@@ -62,16 +63,8 @@ export function apply(ctx: Context, config: Partial<Config> = {}): void {
     }
   }
 
-  const emitter = ctx as unknown as {
-    on(event: 'im/streaming-message', listener: (message: unknown, next: () => unknown[]) => unknown[]): () => void
-    on(event: 'im/before-send', listener: (outgoing: { content: unknown }, next: () => Promise<void>) => Promise<void>): () => void
-  }
-
-  emitter.on('im/streaming-message', (_message, next) => {
-    return rewriteContentRefs(next(), resolveOptions())
-  })
-  emitter.on('im/before-send', async (outgoing, next) => {
-    await next()
-    outgoing.content = rewriteContentRefs(outgoing.content, resolveOptions())
+  ctx.on('im/publish', async (req, next) => {
+    req.content = rewriteElementRefs(req.content, resolveOptions())
+    return await next()
   })
 }

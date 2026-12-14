@@ -8,7 +8,7 @@
  */
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
-import { h, type MessageHandle, type SentPart, type Target } from '@deepseek-ai/cordis-plugin-im-core'
+import { h, type ChatRef, type MessageHandle, type SentPart, type Target } from '@deepseek-ai/cordis-plugin-im-core'
 import type { ImChatKey } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage-domain'
@@ -26,7 +26,6 @@ export interface StoredStreamHandle {
     id: string
     kind: string
     time: number
-    thread?: { id: string; root?: string }
     referrer?: unknown
   }>
   createdAt: number
@@ -37,28 +36,33 @@ export interface StoredStreamHandle {
 
 const storedChatKey = z.string().transform((value): ImChatKey => value as ImChatKey)
 
-const storedPartSchema = z.object({
+const storedBaseChatSchema = z.looseObject({
+  id: z.string(),
+  type: z.string().transform((value): ChatRef['type'] => value as ChatRef['type']),
+  name: z.exactOptional(z.string()),
+})
+
+const storedChatRefSchema = z.looseObject({
+  id: z.string(),
+  type: z.string().transform((value): ChatRef['type'] => value as ChatRef['type']),
+  name: z.exactOptional(z.string()),
+  parent: z.exactOptional(storedBaseChatSchema),
+  rootMessageId: z.exactOptional(z.string()),
+})
+
+const storedPartSchema = z.looseObject({
   id: z.string(),
   kind: z.string(),
   time: z.number(),
-  thread: z.exactOptional(z.object({
-    id: z.string(),
-    root: z.exactOptional(z.string()),
-  })),
   referrer: z.unknown().optional(),
 })
 
-const storedTargetSchema = z.object({
-  chat: z.object({
-    id: z.string(),
-    type: z.string().transform((value): Target['chat']['type'] => value as Target['chat']['type']),
-    name: z.exactOptional(z.string()),
-  }),
-  thread: z.exactOptional(z.union([z.string(), z.literal(true)])),
+const storedTargetSchema = z.looseObject({
+  chat: storedChatRefSchema,
   referrer: z.unknown().optional(),
 })
 
-const streamHandleSchema = z.object({
+const streamHandleSchema = z.looseObject({
   chat: storedChatKey,
   bot: z.string(),
   target: storedTargetSchema,
@@ -91,18 +95,23 @@ export interface StreamHandleStore {
   clear(sessionId: SessionId): void
 }
 
+function serializeChatRef(ref: ChatRef): ChatRef {
+  return {
+    id: ref.id,
+    type: ref.type,
+    ...ref.name === undefined ? {} : { name: ref.name },
+    ...ref.parent === undefined ? {} : { parent: serializeChatRef(ref.parent) },
+    ...ref.rootMessageId === undefined ? {} : { rootMessageId: ref.rootMessageId },
+  }
+}
+
 /** Convert a live `MessageHandle` into a compact, JSON-serializable record (stripping `raw` and `content`). */
 export function serializeHandle(chat: ImChatKey, handle: MessageHandle, now = Date.now()): StoredStreamHandle {
   return {
     chat,
     bot: handle.bot,
     target: {
-      chat: {
-        id: handle.target.chat.id,
-        type: handle.target.chat.type,
-        ...handle.target.chat.name === undefined ? {} : { name: handle.target.chat.name },
-      },
-      ...handle.target.thread === undefined ? {} : { thread: handle.target.thread },
+      chat: serializeChatRef(handle.target.chat),
       ...handle.target.referrer === undefined ? {} : { referrer: handle.target.referrer },
     },
     mode: handle.mode,
@@ -110,7 +119,6 @@ export function serializeHandle(chat: ImChatKey, handle: MessageHandle, now = Da
       id: part.id,
       kind: part.kind,
       time: part.time,
-      ...part.thread === undefined ? {} : { thread: { id: part.thread.id, ...part.thread.root === undefined ? {} : { root: part.thread.root } } },
       ...part.referrer === undefined ? {} : { referrer: part.referrer },
     })),
     createdAt: handle.createdAt,
@@ -124,13 +132,15 @@ export function serializeHandle(chat: ImChatKey, handle: MessageHandle, now = Da
 export function deserializeHandle(stored: StoredStreamHandle): MessageHandle {
   return {
     bot: stored.bot,
-    target: stored.target,
+    target: {
+      chat: serializeChatRef(stored.target.chat),
+      ...stored.target.referrer === undefined ? {} : { referrer: stored.target.referrer },
+    },
     mode: stored.mode,
     parts: stored.parts.map((part): SentPart => ({
       id: part.id,
       kind: part.kind,
       time: part.time,
-      ...part.thread === undefined ? {} : { thread: part.thread },
       ...part.referrer === undefined ? {} : { referrer: part.referrer },
     })),
     createdAt: stored.createdAt,

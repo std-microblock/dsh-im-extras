@@ -49,20 +49,27 @@ test('the message kind derives the v3 rule type from the normalized content', ()
 
 test('a rule reads the message identity, sender, addressing and thread links', () => {
   assert.deepEqual(ruleInput(message(h('message', {}, 'hello'), {
+    chat: {
+      key: 'fake:bot|chat#m-0',
+      bot: 'fake:bot',
+      ref: { id: 'chat#m-0', type: 'thread', parent: { id: 'chat', type: 'group' }, rootMessageId: 'm-0' },
+      parent: 'fake:bot|chat',
+      rootMessage: 'fake:bot|m-0',
+      source: 'team',
+    },
     mentions: { self: true, all: false, users: [{ id: 'user-2', name: 'Bob' }] },
-    thread: { id: 'th-1', root: 'm-0' },
     quote: { key: 'fake:bot|m-0', sender: { id: 'user-2' }, text: 'earlier' },
   })), {
     id: 'm-1',
     source: 'team',
-    chat: { id: 'chat', direct: false },
+    chat: { id: 'chat#m-0', direct: false },
     sender: { id: 'user-1', type: 'user' },
     at_me: true,
     mentions: ['user-2'],
     content: 'hello',
     type: 'text',
     time: 1000,
-    thread_id: 'th-1',
+    thread_id: 'chat#m-0',
     root_id: 'm-0',
     parent_id: 'm-0',
     resources: [],

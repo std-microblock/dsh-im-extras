@@ -2,14 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TriggerLinks } from '../src/link.ts'
 import type {
-  BotLike, ImActivityLike, ImBindingLike, ImChatLike, ImMessageLike, ImOutputRendererLike, ImSendOptionsLike,
+  BotLike, ImActivityLike, ImChatLike, ImMessageLike, ImOutputRendererLike, ImSendOptionsLike,
   ImServiceLike,
 } from '../src/types.ts'
 
 const SESSION = 'im-s1'
 const chatRef = { id: 'oc_123', type: 'group' }
 const chat: ImChatLike = { key: 'lark:cli_test|oc_123', bot: 'lark:cli_test', ref: chatRef, source: 'team' }
-const home: ImBindingLike = { chat: chat.key, writable: true, home: true }
 
 interface Publication {
   chat: string
@@ -17,12 +16,11 @@ interface Publication {
   options: ImSendOptionsLike
 }
 
-function message(messageId: string, threadId?: string): ImMessageLike {
+function message(messageId: string, msgChat: ImChatLike = chat): ImMessageLike {
   return {
     key: `lark:cli_test|${messageId}`,
     seq: 1,
-    chat,
-    ...threadId === undefined ? {} : { thread: { id: threadId } },
+    chat: msgChat,
     sender: { id: 'ou_7', self: false },
   }
 }
@@ -31,16 +29,17 @@ function turn(options: {
   turn?: number
   trigger?: ImMessageLike
   sessionId?: string
-  bindings?: ImBindingLike[]
+  chat?: string | null
   parent?: string
   output?: string
 } = {}): ImActivityLike {
+  const sessionChat = options.chat === null ? undefined : (options.chat ?? chat.key)
   return {
     session: {
       sessionId: options.sessionId ?? SESSION,
       key: 'dispatch:main',
       owner: 'dispatch',
-      bindings: options.bindings ?? [home],
+      ...sessionChat === undefined ? {} : { chat: sessionChat },
       ...options.parent === undefined ? {} : { parent: options.parent },
       ...options.output === undefined ? {} : { output: options.output },
     },
@@ -146,15 +145,15 @@ test('non-streaming renderers, none output, and task first turns still publish l
   const { links, published } = harness({ renderers: [{ id: 'summary', streamsMessage: true }, { id: 'trace' }] })
   links.consider(turn({ sessionId: 's-trace', trigger: message('om_1'), output: 'trace' }), 'start')
   links.consider(turn({ sessionId: 's-none', trigger: message('om_2'), output: 'none' }), 'start')
-  const topic: ImBindingLike = { chat: chat.key, writable: true, home: true, thread: 'omt_9' }
-  links.consider(turn({ sessionId: 's-task', bindings: [topic], parent: 'im-owner' }), 'start')
+  const threadChatKey = 'lark:cli_test|omt_9'
+  links.consider(turn({ sessionId: 's-task', chat: threadChatKey, parent: 'im-owner' }), 'start')
   await settled()
   assert.equal(published.length, 3)
+  assert.equal(published[2]!.chat, threadChatKey)
   assert.equal(published[2]!.options.quote, undefined)
-  assert.equal(published[2]!.options.thread, 'omt_9')
 })
 
-test('unwithdrawable chats keep slot occupied; read-only sessions publish nothing', async () => {
+test('unwithdrawable chats keep slot occupied; sessions without default chat publish nothing', async () => {
   const { links, published, deleted } = harness({ withdrawable: false })
   links.consider(turn({ turn: 1, trigger: message('om_1') }), 'start')
   await settled()
@@ -165,8 +164,8 @@ test('unwithdrawable chats keep slot occupied; read-only sessions publish nothin
   await settled()
   assert.equal(published.length, 1)
 
-  const ro = harness()
-  ro.links.consider(turn({ bindings: [{ chat: chat.key, writable: false }], trigger: message('om_9') }), 'start')
+  const noChat = harness()
+  noChat.links.consider(turn({ chat: null, trigger: message('om_9') }), 'start')
   await settled()
-  assert.deepEqual(ro.published, [])
+  assert.deepEqual(noChat.published, [])
 })

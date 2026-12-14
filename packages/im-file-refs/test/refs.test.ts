@@ -3,10 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { h, normalize, type Element } from '@deepseek-ai/cordis-plugin-im-core'
+import type { ImChat, ImChatKey, ImPublishContext } from '@deepseek-ai/dsh-im'
+import { markdownApi } from '@deepseek-ai/dsh-im/src/markdown.ts'
 import {
-  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteContentRefs, rewriteMarkdownRefs,
+  apply, clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
   type RefRewriteOptions,
-} from '../src/refs.ts'
+} from '../src/index.ts'
 
 function createRepo(
   root: string,
@@ -43,6 +47,17 @@ function createRepo(
   }
 }
 
+function collectByType(node: Element, type: string, out: Element[] = []): Element[] {
+  if (node.type === type) out.push(node)
+  for (const child of node.children) collectByType(child, type, out)
+  return out
+}
+
+function textOf(node: Element): string {
+  if (node.type === 'text') return String((node.attrs as { content?: unknown }).content ?? '')
+  return node.children.map(textOf).join('')
+}
+
 test('parseGitRemoteWebUrl strips credentials and supports HTTPS, SCP SSH, ssh://, GitHub & GitLab', () => {
   assert.deepEqual(
     parseGitRemoteWebUrl('https://oauth2:glpat-secret123@gitlab.example.com/team/frontend/web-app.git'),
@@ -63,7 +78,7 @@ test('parseGitRemoteWebUrl strips credentials and supports HTTPS, SCP SSH, ssh:/
   assert.equal(parseGitRemoteWebUrl('not a url'), undefined)
 })
 
-test('rewrites local repo links to GitHub/GitLab blob URLs pinned to remote SHAs without leaking tokens', () => {
+test('rewriteElementRefs rewrites local repo <a> elements to GitHub/GitLab blob URLs pinned to remote SHAs without leaking tokens', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-'))
   try {
     clearRefCache()
@@ -103,24 +118,34 @@ test('rewrites local repo links to GitHub/GitLab blob URLs pinned to remote SHAs
       pageBaseUrl: 'https://bot.example.com',
     }
 
-    const input = [
+    const md = [
       '- Web [appConfig.tsx:421](web/apps/chat/src/appConfig.tsx) and [http.ts:12-20](web/packages/protocol/src/http.ts)',
       '- GitHub [Http.swift:70-80](<repos/client/Client App/Http.swift>)',
       '- Unpushed branch [handler.rs:306](api/src/handler.rs)',
     ].join('\n')
 
-    const output = rewriteMarkdownRefs(input, options)
-    assert.ok(output.includes(`[appConfig.tsx:421](https://gitlab.example.com/team/web/-/blob/${webSha}/apps/chat/src/appConfig.tsx#L421)`))
-    assert.ok(output.includes(`[http.ts:12-20](https://gitlab.example.com/team/web/-/blob/${webSha}/packages/protocol/src/http.ts#L12-20)`))
-    assert.ok(output.includes(`[Http.swift:70-80](https://github.com/org/client-app/blob/${ghSha}/Client%20App/Http.swift#L70-L80)`))
-    assert.ok(output.includes(`[handler.rs:306](https://gitlab.example.com/team/api/-/blob/${apiMainSha}/src/handler.rs#L306)`))
-    assert.ok(!output.includes('secret'))
+    const expanded = markdownApi.expand(h.markdown(md)).content
+    const output = rewriteElementRefs(expanded, options)
+    // Result must still be valid normalized Satori element tree.
+    assert.doesNotThrow(() => normalize(output))
+
+    const links = collectByType(output, 'a').map(el => ({
+      label: textOf(el),
+      href: (el.attrs as { href: string }).href,
+    }))
+    assert.deepEqual(links, [
+      { label: 'appConfig.tsx:421', href: `https://gitlab.example.com/team/web/-/blob/${webSha}/apps/chat/src/appConfig.tsx#L421` },
+      { label: 'http.ts:12-20', href: `https://gitlab.example.com/team/web/-/blob/${webSha}/packages/protocol/src/http.ts#L12-20` },
+      { label: 'Http.swift:70-80', href: `https://github.com/org/client-app/blob/${ghSha}/Client%20App/Http.swift#L70-L80` },
+      { label: 'handler.rs:306', href: `https://gitlab.example.com/team/api/-/blob/${apiMainSha}/src/handler.rs#L306` },
+    ])
+    assert.ok(!JSON.stringify(output).includes('secret'))
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('rewrites public-root files to artifact URLs, degrades non-repo files, and preserves code/images/external URLs', () => {
+test('rewrites public-root files to artifact URLs, degrades non-repo links (including nested code labels), and preserves code/pre/img/external URLs', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-art-'))
   try {
     clearRefCache()
@@ -146,28 +171,56 @@ test('rewrites public-root files to artifact URLs, degrades non-repo files, and 
     )
 
     const md = [
-      'See [notes.md](notes.md), ![chart](file:///tmp/chart.png), `[raw](local.ts)`, and [ext](https://example.com).',
+      'See [notes.md](notes.md), [`nested.ts`](nested.ts), ![chart](file:///tmp/chart.png), `[raw](local.ts)`, and [ext](https://example.com).',
+      '',
       '```md',
       '[inside-fence](local.ts)',
       '```',
+      '',
       'Artifact: [report](public-root/2026-11-23/report%201.html).',
     ].join('\n')
 
-    const out = rewriteMarkdownRefs(md, options)
-    assert.ok(out.includes('See `notes.md`, ![chart](file:///tmp/chart.png), `[raw](local.ts)`, and [ext](https://example.com).'))
-    assert.ok(out.includes('[inside-fence](local.ts)'))
-    assert.ok(out.includes('[report](https://bot.example.com/agent-artifacts/2026-11-23/report%201.html)'))
+    const expanded = markdownApi.expand(h.markdown(md)).content
+    const out = rewriteElementRefs(expanded, options)
+    // Verify nested `<code>` inside degraded `<a>` flattened cleanly so normalize() accepts it.
+    assert.doesNotThrow(() => normalize(out))
 
-    // Without pageBaseUrl, artifact files degrade cleanly instead of emitting broken relative URLs.
-    const noBaseOut = rewriteMarkdownRefs('[report](public-root/2026-11-23/report%201.html)', { workspaceRoot, publicRoot })
-    assert.equal(noBaseOut, '`report`')
+    const links = collectByType(out, 'a').map(el => ({
+      label: textOf(el),
+      href: (el.attrs as { href: string }).href,
+    }))
+    assert.deepEqual(links, [
+      { label: 'ext', href: 'https://example.com' },
+      { label: 'report', href: 'https://bot.example.com/agent-artifacts/2026-11-23/report%201.html' },
+    ])
+
+    const codes = collectByType(out, 'code').map(textOf)
+    assert.deepEqual(codes, ['notes.md', 'nested.ts', '[raw](local.ts)'])
+
+    const images = collectByType(out, 'img')
+    assert.equal(images.length, 1)
+    assert.equal((images[0]!.attrs as { src: string }).src, 'file:///tmp/chart.png')
+
+    const pres = collectByType(out, 'pre').map(textOf)
+    assert.equal(pres.length, 1)
+    assert.match(pres[0]!, /\[inside-fence\]\(local\.ts\)/)
+
+    // Without pageBaseUrl, artifact files degrade cleanly to <code> instead of emitting broken relative URLs.
+    const noBaseTree = markdownApi.expand(h.markdown('[report](public-root/2026-11-23/report%201.html)')).content
+    const noBaseOut = rewriteElementRefs(noBaseTree, { workspaceRoot, publicRoot })
+    assert.equal(collectByType(noBaseOut, 'a').length, 0)
+    assert.deepEqual(collectByType(noBaseOut, 'code').map(textOf), ['report'])
+
+    // Returns the exact same object reference when nothing changes.
+    const pureExt = markdownApi.expand(h.markdown('Only [ext](https://example.com) and `code`')).content
+    assert.equal(rewriteElementRefs(pureExt, options), pureExt)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('rewriteContentRefs rewrites markdown and <a> elements inside Satori element trees', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-tree-'))
+test('im/publish hook covers both single sends (final=true) and streaming updates (final=false) in one listener', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-hook-'))
   try {
     clearRefCache()
     const workspaceRoot = join(tmp, 'work')
@@ -179,29 +232,68 @@ test('rewriteContentRefs rewrites markdown and <a> elements inside Satori elemen
       files: ['src/main.rs'],
     })
 
-    const options: RefRewriteOptions = { workspaceRoot, pageBaseUrl: 'https://bot.example.com' }
-    const tree = [
-      { type: 'markdown', attrs: { content: 'Check [main.rs:12](app/src/main.rs) and [tmp.txt](tmp.txt)' }, children: [] },
-      {
-        type: 'details',
-        attrs: {},
-        children: [
-          { type: 'a', attrs: { href: 'https://bot.example.com/sessions/s1' }, children: [{ type: 'text', attrs: { content: 'session' }, children: [] }] },
-          { type: 'a', attrs: { href: 'app/src/main.rs:9' }, children: [{ type: 'text', attrs: { content: 'main.rs:9' }, children: [] }] },
-          { type: 'a', attrs: { href: 'missing.txt' }, children: [{ type: 'text', attrs: { content: 'missing.txt' }, children: [] }] },
-        ],
-      },
-    ]
+    const ctx = new Context()
+    apply(ctx, { workspaceRoot, pageBaseUrl: 'https://bot.example.com' })
 
-    const rewritten = rewriteContentRefs(tree, options)
-    assert.equal(
-      (rewritten[0] as { attrs: { content: string } }).attrs.content,
-      `Check [main.rs:12](https://gitlab.example.com/team/app/-/blob/${sha}/src/main.rs#L12) and \`tmp.txt\``,
+    const chat = 'lark:app|oc_1' as ImChatKey
+    const chatInfo: ImChat = {
+      key: chat,
+      bot: 'lark:app',
+      ref: { id: 'oc_1', type: 'group' },
+      source: 'team' as ImChat['source'],
+    }
+
+    // 1. Single send (`final: true`, no `stream`).
+    const singleCtx: ImPublishContext = {
+      chat,
+      chatInfo,
+      options: {},
+      content: h('message', h('details',
+        h('p',
+          h('a', { href: 'https://bot.example.com/sessions/s1' }, 'session'),
+          h('a', { href: 'app/src/main.rs:9' }, 'main.rs:9'),
+          h('a', { href: 'missing.txt' }, 'missing.txt'),
+        ),
+      )),
+      directives: {},
+      final: true,
+    }
+    const singleResult = await ctx.waterfall('im/publish', singleCtx, async () => ({ status: 'confirmed' as const }))
+    assert.equal(singleResult.status, 'confirmed')
+    assert.deepEqual(
+      collectByType(singleCtx.content, 'a').map(el => (el.attrs as { href: string }).href),
+      [
+        'https://bot.example.com/sessions/s1',
+        `https://gitlab.example.com/team/app/-/blob/${sha}/src/main.rs#L9`,
+      ],
     )
-    const detailsChildren = (rewritten[1] as { children: { type: string; attrs: { href?: string } }[] }).children
-    assert.equal(detailsChildren[0]?.attrs.href, 'https://bot.example.com/sessions/s1')
-    assert.equal(detailsChildren[1]?.attrs.href, `https://gitlab.example.com/team/app/-/blob/${sha}/src/main.rs#L9`)
-    assert.equal(detailsChildren[2]?.type, 'code')
+    assert.deepEqual(collectByType(singleCtx.content, 'code').map(textOf), ['missing.txt'])
+
+    // 2. Streaming update frame (`final: false`, with `stream`).
+    const streamCtx: ImPublishContext = {
+      chat,
+      chatInfo,
+      options: {},
+      content: markdownApi.expand(h.markdown('Checking [main.rs:12](app/src/main.rs) and [tmp.txt](tmp.txt)')).content,
+      directives: {},
+      final: false,
+      stream: {
+        id: 'stream-1',
+        strategy: 'patch',
+        final: false,
+        frame: 1,
+        unclosedFences: new Set(),
+        refresh() {},
+        onAbort: () => () => {},
+      },
+    }
+    const streamResult = await ctx.waterfall('im/publish', streamCtx, async () => ({ status: 'queued' as const }))
+    assert.equal(streamResult.status, 'queued')
+    assert.deepEqual(
+      collectByType(streamCtx.content, 'a').map(el => (el.attrs as { href: string }).href),
+      [`https://gitlab.example.com/team/app/-/blob/${sha}/src/main.rs#L12`],
+    )
+    assert.deepEqual(collectByType(streamCtx.content, 'code').map(textOf), ['tmp.txt'])
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

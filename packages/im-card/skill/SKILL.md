@@ -191,7 +191,7 @@ handler, `const card = useCard()` gives:
 
 Title `theme`: `default` `info` (blue) `success` (green) `warning` (orange) `danger` (red).
 
-**`button`**: an action button with `onClick`, a link button with `type="link" href="https://…"`, or — without either — a label that does nothing when clicked (use `disabled` and `variant="text"` for a visual label).
+**`button`**: an action button with `onClick`, a link button with `type="link" href="https://…"`, or a disabled visual label with `disabled` (and `variant="text"`). An enabled `<button>` without `onClick` is rejected (`data` alone does not send anything to you — call `agent.send(...)` in `onClick` or use `<PromptButton>` / `<PromptChoices>`).
 Its children are the label text.
 
 | attr | values |

@@ -12,14 +12,17 @@ export type SummaryLocale = 'zh' | 'en'
 export type FirstOutput = 'immediate' | 'first-tool'
 
 /**
- * Operator configuration of the summary renderer: reply language, answer bound, publish pacing, the stop button, and
+ * Operator configuration of the summary renderer: reply language, publish pacing, the stop button, and
  * the cadence and bounds of the model-written progress summaries.
  */
 export interface SummaryConfig {
   /** Reply language; `zh` by default. Progress summaries are written in this language too. */
   locale: SummaryLocale
-  /** Characters of the answer shown at most (the platform's `limit.text.chars` wins when it is smaller). */
-  maxChars: number
+  /**
+   * @deprecated No longer truncates answers before `im/publish`; real platform limits are enforced post-`im/publish`
+   *   by `dsh-im` (`fitLimit: true`). Retained as optional so existing profile configs stay valid.
+   */
+  maxChars?: number
   /** Minimum interval between two published states of the one streamed message. */
   intervalMs: number
   /** Whether the message appears as the turn starts or at its first tool call. */
@@ -47,7 +50,7 @@ export interface SummaryConfig {
 /** Validated operator configuration. */
 export const Config = z.object({
   locale: z.union(['zh', 'en']).default('zh'),
-  maxChars: z.natural().min(1).default(4000),
+  maxChars: z.natural().min(1),
   intervalMs: z.natural().min(1).default(1200),
   firstOutput: z.union(['immediate', 'first-tool']).default('immediate'),
   showStop: z.boolean().default(true),

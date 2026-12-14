@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { h } from '@deepseek-ai/cordis-plugin-im-core'
-import type { ImChatKey, ImMessage, ImSendResult } from '@deepseek-ai/dsh-im'
+import { ImError, type ImChat, type ImChatKey, type ImMessage, type ImResolveChatRequest, type ImSendResult } from '@deepseek-ai/dsh-im'
 import { applyTools, ImageTools, StickerHost, StickerLibrary, stickerPrompt, type RunResult } from '../src/index.ts'
 import { config, memoryStorage, PNG, png, quiet, tempDir } from './helpers.ts'
 
 const CHAT = 'lark:app|chat-1' as ImChatKey
+const THREAD_CHAT = 'lark:app|thread-1' as ImChatKey
+const CHAT_INFO: ImChat = {
+  key: CHAT,
+  bot: 'lark:app',
+  ref: { id: 'chat-1', type: 'group' },
+  source: 'lark' as ImChat['source'],
+}
+const THREAD_CHAT_INFO: ImChat = {
+  key: THREAD_CHAT,
+  bot: 'lark:app',
+  ref: { id: 'thread-1', type: 'thread', parent: { id: 'chat-1', type: 'group' }, rootMessageId: 'm1' },
+  parent: CHAT,
+  rootMessage: 'lark:app|m1' as ImChat['rootMessage'],
+  source: 'lark' as ImChat['source'],
+}
 const failing = async (): Promise<RunResult> => ({ code: -1, stdout: Buffer.alloc(0), stderr: '' })
 
 function stored(seq: number, content: ReturnType<typeof h>, self: boolean, text = ''): ImMessage {
@@ -32,7 +47,7 @@ async function setup(patch: Parameters<typeof config>[0] = {}) {
   const fetched: string[] = []
   const im = {
     history: { after: (_chat: ImChatKey, seq: number, limit: number) => messages.filter(m => m.seq > seq).slice(0, limit) },
-    chat: () => ({ key: CHAT, bot: 'lark:app', source: 'lark' }),
+    chat: (key: ImChatKey) => (key === THREAD_CHAT ? THREAD_CHAT_INFO : CHAT_INFO),
     send: async (chat: ImChatKey, content: unknown, options: unknown): Promise<ImSendResult> => {
       sends.push({ chat, content, options })
       return { status: 'confirmed' }
@@ -162,23 +177,51 @@ describe('sending and the automatic sticker', () => {
       assert.equal(t.sends.length, 0)
     } finally { await t.cleanup() }
   })
+
+  it('autoOf traces parent chat rules and per-chat overrides for child thread chats', async () => {
+    const t = await setup({ rules: [{ chats: [CHAT], auto: { percent: 17 } }] })
+    try {
+      // Inherits parent chat rule.
+      assert.equal(t.host.autoOf(THREAD_CHAT).percent, 17)
+      // Inherits parent per-chat override when thread has none.
+      await t.library.setChat(CHAT, { enabled: false, percent: 2 })
+      assert.equal(t.host.autoOf(THREAD_CHAT).enabled, false)
+      assert.equal(t.host.autoOf(THREAD_CHAT).percent, 2)
+      // Thread-specific override wins over parent override.
+      await t.library.setChat(THREAD_CHAT, { enabled: true, percent: 42 })
+      assert.equal(t.host.autoOf(THREAD_CHAT).enabled, true)
+      assert.equal(t.host.autoOf(THREAD_CHAT).percent, 42)
+    } finally { await t.cleanup() }
+  })
 })
 
 describe('tools', () => {
   async function tools() {
     const t = await setup()
     const registered = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-    const record = { sessionId: 's1', owner: 'conversation', bindings: [{ chat: CHAT, writable: true, home: true }] }
+    const record = { sessionId: 's1', owner: 'conversation', chat: CHAT }
+    const triggerMsg = stored(1, h('message', 'hi'), false, 'hi')
+    const resolveCalls: ImResolveChatRequest[] = []
     const im = {
-      sessions: { of: (id: string) => (id === 's1' ? record : undefined), get: () => undefined, trigger: () => undefined },
+      sessions: {
+        of: (id: string) => (id === 's1' ? record : undefined),
+        get: () => undefined,
+        trigger: (id: string) => (id === 's1' ? triggerMsg : undefined),
+      },
+      resolveChat: async (request: ImResolveChatRequest): Promise<ImChat> => {
+        resolveCalls.push(request)
+        if (request.requested === undefined || request.requested === CHAT) return CHAT_INFO
+        if (request.requested === THREAD_CHAT) return THREAD_CHAT_INFO
+        throw new ImError('access', `This session may not access chat ${request.requested}.`)
+      },
     }
     const ctx = { tools: { register: (tool: { name: string; execute: never }) => { registered.set(tool.name, tool) } } }
     applyTools(ctx as never, im as never, t.library, t.host, ['send_sticker', 'sticker_search', 'sticker_collect'])
     const exec = { callId: 'call-1', signal: new AbortController().signal, agent: { session: { id: 's1' } } }
-    return { ...t, registered, exec }
+    return { ...t, registered, exec, resolveCalls, triggerMsg }
   }
 
-  it('search lists enabled stickers; send picks by tag; collect saves a chat picture', async () => {
+  it('search lists enabled stickers; send resolves via im.resolveChat and ALWAYS attributes session; collect resolves with kind=read', async () => {
     const t = await tools()
     try {
       const a = (await t.library.add({ data: png(1), source: 'upload' })).row
@@ -192,6 +235,12 @@ describe('tools', () => {
       assert.equal(sent.status, 'confirmed')
       assert.equal(sent.sticker, `#${a.id} 翻白眼的狗`)
       assert.equal(t.sends[0]!.chat, CHAT)
+      // Always passes session attribution (no drop-session hack!).
+      assert.equal((t.sends[0]!.options as { session?: string }).session, 's1')
+      assert.equal(t.resolveCalls[0]?.kind, 'write')
+      assert.equal(t.resolveCalls[0]?.purpose, 'send_sticker')
+      assert.equal(t.resolveCalls[0]?.trigger, t.triggerMsg)
+
       const refused = await t.registered.get('send_sticker')!.execute({ id: b.id }, t.exec) as { status: string }
       assert.equal(refused.status, 'error')
       const foreign = await t.registered.get('send_sticker')!.execute({ chat: 'lark:app|other' }, t.exec) as { status: string; code: string }
@@ -204,6 +253,10 @@ describe('tools', () => {
       assert.equal(collected.created, true)
       assert.equal(collected.sticker.desc, '一只鸭子')
       assert.deepEqual(collected.sticker.tags, ['general'])
+      const collectResolve = t.resolveCalls.find(c => c.purpose === 'sticker_collect')
+      assert.equal(collectResolve?.kind, 'read')
+      assert.equal(collectResolve?.trigger, t.triggerMsg)
+
       const missing = await t.registered.get('sticker_collect')!.execute({ id: '9.1' }, t.exec) as { status: string; code: string }
       assert.equal(missing.code, 'unavailable')
     } finally { await t.cleanup() }

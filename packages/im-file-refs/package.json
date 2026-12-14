@@ -25,11 +25,13 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/cordis-plugin-im-core": "*",
     "@deepseek-ai/dsh-im": "*",
     "@deepseek-ai/schemastery": "*"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/cordis-plugin-im-core": { "optional": true },
     "@deepseek-ai/dsh-im": { "optional": true },
     "@deepseek-ai/schemastery": { "optional": true }
   }

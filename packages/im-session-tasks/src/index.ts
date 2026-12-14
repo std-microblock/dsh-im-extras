@@ -10,7 +10,7 @@
  */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-storage-domain'
-import type { ImApi, ImBinding, ImMessage } from '@deepseek-ai/dsh-im'
+import type { ImApi, ImChatKey, ImMessage } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   ImTask, ImTaskDelivery, ImTaskDescribe, ImTaskFilter, ImTaskPlacer, ImTaskStart, ImTasks, SessionTasksConfig,
@@ -120,13 +120,13 @@ export class ImTasksService extends Service implements ImTasks {
   }
 
   /**
-   * Move a task worker to new IM bindings and update its home chat.
+   * Move a task worker to a new default chat and update its stored chat.
    * @param worker - the worker session id or key.
-   * @param bindings - replacement IM bindings for the worker.
+   * @param chat - replacement default chat key for the worker.
    * @returns the updated task.
    */
-  relocate(worker: SessionId | string, bindings: ImBinding[]): Promise<ImTask> {
-    return this.host.relocate(worker, bindings)
+  relocate(worker: SessionId | string, chat: ImChatKey): Promise<ImTask> {
+    return this.host.relocate(worker, chat)
   }
 
   /**

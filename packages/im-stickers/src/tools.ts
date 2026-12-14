@@ -1,13 +1,13 @@
 /**
  * The sticker tools: `send_sticker`, `sticker_search`, `sticker_collect`, and the system prompt section that explains
- * them. Each tool resolves the calling agent's hosted IM session; a session may send into and collect from the chats
- * its bindings (or its hosted ancestors' bindings) name.
+ * them. Each tool resolves the calling agent's hosted IM session and authorizes its target chat through
+ * `ctx.im.resolveChat`.
  *
  * @module dsh-im-stickers/tools
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { ImError, type ImApi, type ImChatKey, type ImSessionRecord } from '@deepseek-ai/dsh-im'
+import { ImError, type ImApi, type ImSessionRecord } from '@deepseek-ai/dsh-im'
 import { operationId } from './keys.ts'
 import { defineTool, type ParameterSchemaSpec, type ToolRunContext, type ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { StickerHost } from './host.ts'
@@ -100,7 +100,15 @@ export function applyTools(ctx: Context, im: ImApi, library: StickerLibrary, hos
       output: { schema: sendOutput, render },
       execute: (args, exec) => run(async () => {
         const record = caller(im, exec)
-        const chat = targetChat(im, record, args.chat)
+        const trigger = im.sessions.trigger(record.sessionId)
+        const resolved = await im.resolveChat({
+          session: record,
+          kind: 'write',
+          purpose: 'send_sticker',
+          ...args.chat === undefined ? {} : { requested: args.chat },
+          ...trigger === undefined ? {} : { trigger },
+        })
+        const chat = resolved.key
         let row = args.id === undefined ? undefined : library.get(args.id)
         if (args.id !== undefined && (row === undefined || !row.enabled)) {
           throw new ImError('access', `Sticker #${args.id} does not exist or is disabled.`)
@@ -114,10 +122,8 @@ export function applyTools(ctx: Context, im: ImApi, library: StickerLibrary, hos
           })
         }
         if (row === undefined) throw new ImError('unavailable', 'No enabled sticker matches; try other tags or none.')
-        // sticker-router-send: unattributed (active message) without a writable grant — same path as the automatic sticker.
-        const publish = boundChats(im, record, true).has(chat)
         const result = await host.send(chat, row, {
-          ...publish ? { session: record.sessionId } : {},
+          session: record.sessionId,
           operationId: operationId(record.sessionId, exec.callId),
         })
         return {
@@ -169,7 +175,15 @@ export function applyTools(ctx: Context, im: ImApi, library: StickerLibrary, hos
       output: { schema: collectOutput, render },
       execute: (args, exec) => run(async () => {
         const record = caller(im, exec)
-        const chat = targetChat(im, record, args.chat, false)
+        const trigger = im.sessions.trigger(record.sessionId)
+        const resolved = await im.resolveChat({
+          session: record,
+          kind: 'read',
+          purpose: 'sticker_collect',
+          ...args.chat === undefined ? {} : { requested: args.chat },
+          ...trigger === undefined ? {} : { trigger },
+        })
+        const chat = resolved.key
         let collected: { row: Awaited<ReturnType<StickerHost['collect']>>['row']; created: boolean }
         try {
           collected = await host.collect(chat, args.id, exec.signal)
@@ -222,32 +236,6 @@ function caller(im: ImApi, exec: ToolRunContext): ImSessionRecord {
   const record = agent === undefined ? undefined : im.sessions.of(agent.session.id)
   if (record === undefined) throw new ImError('ownership', 'Sticker tools require a session the IM host serves.')
   return record
-}
-
-/** Chats a session (and its hosted ancestors) is bound to. */
-function boundChats(im: ImApi, record: ImSessionRecord, writable: boolean): Set<string> {
-  const chats = new Set<string>()
-  let current: ImSessionRecord | undefined = record
-  const seen = new Set<string>()
-  while (current !== undefined && !seen.has(current.sessionId)) {
-    seen.add(current.sessionId)
-    for (const binding of current.bindings) if (!writable || binding.writable) chats.add(binding.chat)
-    current = current.parent === undefined ? undefined : im.sessions.get(current.parent)
-  }
-  return chats
-}
-
-/** The chat a tool call addresses: the named one, else the trigger's, else the home binding's. */
-function targetChat(im: ImApi, record: ImSessionRecord, named: string | undefined, writable = true): ImChatKey {
-  // sticker-router-send: a read-only binding (a dispatch Router) may not publish *with its session*, but the sticker library is
-  // the bot's own voice and the Router is who talks in the chat. A bound read-only chat is accepted here; the send
-  // below then drops the session attribution instead of failing.
-  const allowed = boundChats(im, record, false)
-  const chat = named ?? im.sessions.trigger(record.sessionId)?.chat.key ?? record.bindings.find(binding => binding.home)?.chat
-    ?? record.bindings[0]?.chat
-  if (chat === undefined) throw new ImError('access', 'This session is bound to no chat.')
-  if (!allowed.has(chat)) throw new ImError('access', `This session may not ${writable ? 'publish into' : 'read'} chat ${chat}.`)
-  return chat as ImChatKey
 }
 
 /** Run one tool operation, reporting a declared `ImError` as a value. */

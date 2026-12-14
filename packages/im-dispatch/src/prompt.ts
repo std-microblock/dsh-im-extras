@@ -72,11 +72,31 @@ export const DEFAULT_DISPATCHER_PROMPT = [
   '规则字段参考（仅在管理既有规则或用 im_search 时使用）：' + RULE_FIELDS,
 ].join('\n')
 
+/** Optional runtime chat context for a Task Worker prompt (only populated for Thread Chats under a regular `'group'` parent). */
+export interface WorkerPromptContext {
+  /** Worker's default Thread Chat key (`session.chat`). */
+  threadChat?: string
+  /** Enclosing regular `'group'` parent chat key (`parent.ref.type === 'group'`). */
+  parentGroupChat?: string
+}
+
+/**
+ * Guidance block explaining default Thread Chat scope vs explicit parent group access.
+ * Only shown to workers whose default chat is a Thread Chat under a regular `'group'` parent (never topic-mode or isolated chats).
+ */
+export function workerThreadParentGuidance(threadChat: string, parentGroupChat: string): string {
+  return `• 你的默认会话是话题会话 \`${threadChat}\`：省略 \`chat\` 参数时，所有对外回复与历史读取（\`im_send\` / \`im_reply\` / \`im_history\` / \`im_read\` / \`im_search\`）默认作用于该话题会话；如需在主群公开发言或读取主群消息，请显式传入 \`chat: "${parentGroupChat}"\`。`
+}
+
 /**
  * Shipped Chinese guidance for each Task Worker.
  * @param streams - whether worker's final answer text auto-publishes through an output renderer (e.g. `summary`).
+ * @param context - optional thread/parent-group context for regular-group thread workers.
  */
-export function workerPrompt(streams: boolean): string {
+export function workerPrompt(streams: boolean, context?: WorkerPromptContext): string {
+  const threadParentLine = context?.threadChat !== undefined && context?.parentGroupChat !== undefined
+    ? [workerThreadParentGuidance(context.threadChat, context.parentGroupChat)]
+    : []
   return [
     '你是一个后台任务 Worker 会话，独立承接并完成一件具体事项。',
     '',
@@ -86,13 +106,13 @@ export function workerPrompt(streams: boolean): string {
     '• **尽早自述，并且允许先快速看几眼**：读完交接消息后，最多做 2–3 次快速只读查看（如 `ls`、读一眼目标文件、`git log -1`）确认对象是谁，然后**必须立即调用 `task_describe`**，早于任何深入调研、长命令、写文件或改代码；它不必等“理清目标”才写，按已有信息写下最准确的 `description`（具体项目/页面/单据/仓库、涉及的 MR/需求号、产出路径与当前进度/完成状态）。',
     '• 之后目标/范围理清或有变化时必须再调用 `task_describe` 覆盖更新（整个任务通常至少两次：开头一次、理清/收尾时一次）；目标是让 Router 随时能按这份描述正确拆分新请求。',
     '• **`wantedTopics` 默认必须留空 `[]`！**',
-    '  - 绝大多数一次性交付任务（例如做某个小游戏、写一张交互卡片、写一份脚本、回答某个一次性问题）**禁止填写 `wantedTopics`**！因为同类话题中的新请求（例如先做了一个 Flappy Bird 小游戏，之后群友说『再做个像素贪吃蛇』）应当开新任务而不是转给你；哪怕留空 `[]`，别人在你这个话题串里 `@bot` 追问修改也会由 Router 通过 `<thread-context>` 与你的 `description` 转交给你。',
+    '  - 绝大多数一次性交付任务（例如做某个小游戏、写一张交互卡片、写一份脚本、回答某个一次性问题）**禁止填写 `wantedTopics`**！因为同类话题中的新请求（例如先做了一个 Flappy Bird 小游戏，之后群友说『再做个像素贪吃蛇』）应当开新任务而不是转给你；哪怕留空 `[]`，别人在你这个话题里 `@bot` 追问修改也会由 Router 通过 `<thread-context>` 与你的 `description` 转交给你。',
     '  - 反例（严禁）：做 Flappy Bird 小游戏时填 `wantedTopics: ["像素游戏", "网页小游戏", "小游戏"]` —— 错误！这些宽泛品类词会误导 Router 把后续别的像素游戏也塞给你；正确写法是 `wantedTopics: []`。',
     '  - 只有**长期驻留的专项守望/持续归集任务**（明确要持续接收未来不 @bot 或跨群的相关消息，如具体需求单 `"REQ-12345"`、特定发布 `"App 1.0.9 发版"`、特定线上告警名 `"支付网关 502 告警"`）才填写高区分度的具体专有名词到 `wantedTopics`，并按需设置 `topicScope`（`"chat"` 或 `"all"`）。',
-    '• `followThread` 默认为 `false`（Worker 不会自动绑定话题跟贴或自动订阅未 `@bot` 消息）；除非任务明确需要持续监听该话题内未 `@bot` 的消息，否则不要开启 `followThread: true`。',
+    '• `followThread` 默认为 `false`（Worker 不会自动订阅话题内未 `@bot` 消息）；除非任务明确需要持续监听该话题内未 `@bot` 的消息，否则不要开启 `followThread: true`。',
     '',
     '【2. 话题显式触发 vs 确定性路由规则】',
-    '• 在支持话题的群聊中，你的回复会自动收敛到该任务的专属话题串（thread）内；默认情况下只有显式 `@bot` 或回复机器人的消息才会经过群 Router 甄别并按需转交给你，不会自动投递话题内的未 `@bot` 闲聊或表情回应。',
+    '• 在支持话题的群聊中，你的默认会话就是该任务专属的话题会话；默认情况下只有显式 `@bot` 或回复机器人的消息才会经过 Router 甄别并按需转交给你，不会自动投递话题内的未 `@bot` 闲聊或表情回应。',
     '• 仅在明确开启了 `followThread: true` 时，话题内的普通跟进消息及表情回应（`<im-reaction ... />`）才会自动投递给你；对普通点赞/已阅类 reaction 无需客套回复（如不需对外发言可调 `no_output` 静默）。',
     '• 除非明确需要订阅主时间线上的特定流式消息（例如某机器人告警、某个关键字、或强制某个话题连 `@bot` 也跳过 Router 直接归你 `cut`），否则**不要**调用 `add_route_rule` 自动绑定规则（' + RULE_FIELDS + '）。',
     '• 禁止添加全群范围的无作用域 `im.at_me` 规则（必须限定 `im.thread_id` 或 `im.root_id`），否则会劫持无关话题并造成重复回复。任务彻底不需要监听时请移除不再需要的规则。',
@@ -103,8 +123,9 @@ export function workerPrompt(streams: boolean): string {
     '',
     '【4. 对外发言规则】',
     streams
-      ? '• 你最终输出的回答文本会自动流式发布到你的主任务所在群与话题中；如果某条消息是通过 `route_messages_to_task` 或 `steer_task` 从其他群跨群转交过来的，请使用 `im_reply` 并显式指定那条消息所在的 `chat` key 回复原群。'
-      : '• 当前部署未开启自动文本流发布（output=none），聊天窗口不会自动看到你的直接文本回复，请务必通过 `im_reply` 指定目标 `chat` key（及话题）向发送方答复。',
+      ? '• 你最终输出的回答文本会自动流式发布到你的默认会话中；如果某条消息是通过 `route_messages_to_task` 或 `steer_task` 从其他群跨群转交过来的，请使用 `im_reply` 或 `im_send` 并显式传入那条消息所在的 `chat` key 回复原群。'
+      : '• 当前部署未开启自动文本流发布（output=none），聊天窗口不会自动看到你的直接文本回复，请务必通过 `im_reply` 或 `im_send` 向目标会话答复（省略 `chat` 默认发往当前任务会话，跨会话回复时显式传入 `chat` key）。',
+    ...threadParentLine,
     '• 链接只能是 GitLab blob、`agent-artifacts` 页面或外部 http(s) 地址；本机路径只写作行内代码（要人打开的文件先放到 `./public-root/<date>/`），否则同事点开是死链。',
     '',
     '【5. 事实与口径纪律（每条都踩过坑）】',

@@ -149,7 +149,7 @@ export interface SessionStatusSnapshot {
 
 /** Dependencies injected into {@link SessionStatusTracker}. */
 export interface SessionStatusDeps {
-  readonly im: Pick<ImServiceLike, 'sessions'>
+  readonly im: Pick<ImServiceLike, 'sessions' | 'chat'>
   readonly jobs: () => JobsServiceLike | undefined
   readonly subagents: () => SubagentsServiceLike | undefined
   readonly agents: () => AgentsServiceLike | undefined
@@ -494,9 +494,13 @@ export class SessionStatusTracker {
       return true
     }
 
-    // Security check 1: session must be hosted and bound to the chat the click came from.
+    // Security check 1: session must be hosted and bound to the chat (or a thread chat under it) the click came from.
     const record = this.deps.im.sessions.get?.(sessionId)
-    if (record === undefined || event.chat === undefined || !record.bindings.some(b => b.chat === event.chat!.key)) {
+    const chatMatches = record !== undefined
+      && event.chat !== undefined
+      && (record.chat === event.chat.key
+        || (record.chat !== undefined && this.deps.im.chat?.(record.chat)?.parent === event.chat.key))
+    if (!chatMatches) {
       await respond('warning', '当前会话未绑定到此对话，无法操作')
       return true
     }

@@ -24,14 +24,46 @@ function elementOf(node: CardNode): Element {
   return make(node.t, { ...node.a }, ...children)
 }
 
+/** Reserved token id assigned by the VM renderer to action buttons that have no `onClick` handler. */
+export const INERT_BUTTON_TOKEN = 'inert'
+
+/** Whether an element `id` refers to an inert (handler-less) action button, before or after prefixing. */
+function isInertButtonId(id: unknown): boolean {
+  if (typeof id !== 'string' || id === '') return true
+  return id === INERT_BUTTON_TOKEN || /^dsh:card:[^:]+:inert$/.test(id)
+}
+
+/** Reject enabled action/submit buttons without a click handler so broken cards fail fast before publishing. */
+function assertInteractiveButtons(nodes: readonly CardNode[]): void {
+  for (const node of nodes) {
+    if (
+      node.t === 'button'
+      && (node.a.type === 'action' || node.a.type === 'submit')
+      && node.a.disabled !== true
+      && isInertButtonId(node.a.id)
+    ) {
+      const label = textOf(node.c)
+      const shown = label ? ` ${JSON.stringify(label)}` : ''
+      throw new CardTreeError(
+        `invalid card content: interactive <button>${shown} has no onClick handler — `
+        + 'add onClick={...} (call agent.send(...) if clicks should notify you), use <PromptButton>/<PromptChoices>, '
+        + 'or set disabled={true} for a non-interactive label',
+      )
+    }
+    assertInteractiveButtons(node.c)
+  }
+}
+
 /**
  * The elements of one rendered card.
  * @param tree - root nodes the runtime produced.
+ * @param options - `allowInertEnabled`: permit enabled handler-less buttons (for reviving legacy stored cards).
  * @returns the children of the card's `<message>` root: what the card contributes to a message.
  * @throws CardTreeError when the tree is not valid message content.
  */
-export function cardElements(tree: CardNode[]): Element[] {
+export function cardElements(tree: CardNode[], options?: { allowInertEnabled?: boolean }): Element[] {
   const roots = tree.length === 1 && tree[0]!.t === 'message' ? tree[0]!.c : tree
+  if (options?.allowInertEnabled !== true) assertInteractiveButtons(roots)
   const elements = roots.map(elementOf)
   try {
     normalize(h('message', ...elements))

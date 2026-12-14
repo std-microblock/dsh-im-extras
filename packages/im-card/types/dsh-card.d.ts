@@ -410,11 +410,15 @@ interface ButtonStyle {
 
 type WithChildren<A = {}> = A & { children?: Child; key?: string | number }
 
-/** An action button (with or without a handler: without one it is an inert label), a link button or a form submit. */
+/**
+ * An action button (requires `onClick`; omit `onClick` only with `disabled={true}` for a non-interactive label), a form
+ * submit button, or a link button. For one-tap replies to the agent, prefer `<PromptButton>` or `<PromptChoices>`.
+ */
 type ButtonProps =
-  | WithChildren<ButtonStyle & { type?: 'action'; onClick?: (event: ClickEvent) => void | Promise<void>; data?: string }>
-  | WithChildren<ButtonStyle & { type: 'submit'; onClick: (event: ClickEvent) => void | Promise<void>; data?: string }>
   | WithChildren<ButtonStyle & { type: 'link'; href: string }>
+  | WithChildren<ButtonStyle & { type: 'submit'; onClick: (event: ClickEvent) => void | Promise<void>; data?: string }>
+  | WithChildren<Omit<ButtonStyle, 'disabled'> & { type?: 'action'; disabled: true; onClick?: undefined; data?: undefined }>
+  | WithChildren<ButtonStyle & { type?: 'action'; onClick: (event: ClickEvent) => void | Promise<void>; data?: string }>
 
 /** Presentation and form identity shared by both kinds of `<select>`. */
 interface SelectStyle {
@@ -538,6 +542,7 @@ declare global {
       /** Caption-sized text. */
       small: WithChildren
       img: WithChildren<{ src: string; alt?: string; width?: number; height?: number }>
+      /** Interactive button: requires `onClick` (or `type="link" href`, or `disabled={true}` for a visual label). For one-tap replies to the agent, prefer `<PromptButton>` or `<PromptChoices>`. */
       button: ButtonProps
       /** A row of buttons; `width="fill"` makes equal-width columns. */
       'button-group': WithChildren<{ width?: 'auto' | 'fill'; align?: Align }>

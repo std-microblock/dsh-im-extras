@@ -15,7 +15,7 @@ import {
 } from '../src/service.ts'
 import { applySelfNotifyTool, SELF_NOTIFY_TOOL } from '../src/tool.ts'
 import type {
-  DispatchServiceLike, DomainLike, DomainSpecLike, ImBindingLike, ImCardsLike, ImChatLike,
+  DispatchServiceLike, DomainLike, DomainSpecLike, ImCardsLike, ImChatLike,
   ImCompositionLike, ImDeliveryLike, ImHostedRecord, ImService, ImSessionSpecLike, ImStoredMessage,
   ImTaskLike, ImTasksLike, ImTaskStartLike, KvTableLike, Logger, PublishedCardLike,
   StorageDomainLike, ToolDefinitionLike, ToolsLike,
@@ -475,7 +475,13 @@ interface RecordedDelivery {
 interface RecordedSend {
   readonly chat: string
   readonly content: unknown
-  readonly options: { session?: string; quote?: string; thread?: string | true; operationId?: string } | undefined
+  readonly options: { session?: string; quote?: string; operationId?: string } | undefined
+}
+
+interface RecordedMarkdownSend {
+  readonly chat: string
+  readonly text: string
+  readonly options: { session?: string; quote?: string; operationId?: string } | undefined
 }
 
 interface RecordedInlineCard {
@@ -484,10 +490,8 @@ interface RecordedInlineCard {
   readonly session: string
   readonly chat: string
   readonly quote?: string
-  readonly thread?: string | true
   readonly operationId?: string
   readonly requester?: { id: string; name?: string }
-  readonly grant?: boolean
   readonly typecheck?: boolean
   readonly rehearse?: boolean
   readonly useSessionFiles?: boolean
@@ -499,17 +503,15 @@ interface RecordedFileCard {
   readonly session: string
   readonly chat: string
   readonly quote?: string
-  readonly thread?: string | true
   readonly operationId?: string
   readonly requester?: { id: string; name?: string }
-  readonly grant?: boolean
   readonly typecheck?: boolean
 }
 
-/** Realistic fake IM host supporting chats, history, sessions, bindings, deliveries, and send. */
+/** Realistic fake IM host supporting chats, Thread-as-Chat derivation, history, sessions, deliveries, and sendMarkdown. */
 class FakeImHost {
   readonly chats = new Map<string, ImChatLike>()
-  readonly sources = new Map<string, { id: string; writable?: boolean }>()
+  readonly sources = new Map<string, { id: string; bot?: string; chats?: readonly string[]; writable?: boolean }>()
   readonly threadlessBots = new Set<string>()
   readonly sessionsById = new Map<string, ImHostedRecord>()
   readonly sessionsByKey = new Map<string, ImHostedRecord>()
@@ -518,15 +520,17 @@ class FakeImHost {
   readonly chatHistory = new Map<string, ImStoredMessage[]>()
   readonly deliveries: RecordedDelivery[] = []
   readonly sends: RecordedSend[] = []
-  readonly binds: { sessionId: string; bindings: ImBindingLike[] }[] = []
+  readonly markdownSends: RecordedMarkdownSend[] = []
+  readonly setChats: { sessionId: string; chat: string | undefined }[] = []
   failNextSend: string | undefined
   private nextMsgSeq = 1
   private nextSessionSeq = 1
 
   constructor() {
-    this.sources.set('lark-rw', { id: 'lark-rw', writable: true })
-    this.sources.set('lark-ro', { id: 'lark-ro', writable: false })
-    this.sources.set('qq-rw', { id: 'qq-rw', writable: true })
+    // Order matters: more specific read-only rule precedes wildcard writable rule for lark:bot.
+    this.sources.set('lark-ro', { id: 'lark-ro', bot: 'lark:bot', chats: ['oc_ro'], writable: false })
+    this.sources.set('lark-rw', { id: 'lark-rw', bot: 'lark:bot', writable: true })
+    this.sources.set('qq-rw', { id: 'qq-rw', bot: 'qq:bot', writable: true })
     this.threadlessBots.add('qq:bot')
 
     this.addChat('lark:bot|oc_main', 'group', 'lark-rw')
@@ -537,13 +541,37 @@ class FakeImHost {
     this.addChat('qq:bot|oc_qq', 'group', 'qq-rw')
   }
 
-  addChat(key: string, type: string, source: string): void {
-    const id = key.includes('|') ? key.slice(key.indexOf('|') + 1) : key
-    this.chats.set(key, { key, ref: { id, type }, source })
+  addChat(key: string, type: string, source: string): ImChatLike {
+    const bar = key.indexOf('|')
+    const bot = bar < 0 ? '' : key.slice(0, bar)
+    const id = bar < 0 ? key : key.slice(bar + 1)
+    const chat: ImChatLike = { key, bot, ref: { id, type }, source }
+    this.chats.set(key, chat)
+    return chat
+  }
+
+  addThreadChat(parentKey: string, rootMessageId: string): ImChatLike {
+    const parent = this.chats.get(parentKey)
+    assert.ok(parent !== undefined, `parent chat ${parentKey} not found`)
+    const bot = parent.bot ?? parentKey.slice(0, parentKey.indexOf('|'))
+    const childId = `${parent.ref.id}#${rootMessageId}`
+    const childKey = `${bot}|${childId}`
+    const existing = this.chats.get(childKey)
+    if (existing !== undefined) return existing
+    const child: ImChatLike = {
+      key: childKey,
+      bot,
+      ref: { id: childId, type: 'thread', parent: parent.ref, rootMessageId },
+      parent: parent.key,
+      rootMessage: `${bot}|${rootMessageId}`,
+      source: parent.source,
+    }
+    this.chats.set(childKey, child)
+    return child
   }
 
   addSession(record: ImHostedRecord): ImHostedRecord {
-    const copy: ImHostedRecord = { ...record, bindings: record.bindings.map(b => ({ ...b })) }
+    const copy: ImHostedRecord = { ...record }
     this.sessionsById.set(copy.sessionId, copy)
     this.sessionsByKey.set(copy.key, copy)
     return copy
@@ -553,16 +581,20 @@ class FakeImHost {
     chat: string
     id: string
     seq?: number
-    thread?: { id: string; root?: string }
   }): ImStoredMessage {
     const bot = input.chat.slice(0, input.chat.indexOf('|'))
     const list = this.chatHistory.get(input.chat) ?? []
     const seq = input.seq ?? (list.length + 1)
+    const chatInfo = this.chats.get(input.chat)
     const msg: ImStoredMessage = {
       key: `${bot}|${input.id}`,
-      chat: { key: input.chat },
+      chat: {
+        key: input.chat,
+        ...chatInfo === undefined ? {} : { ref: chatInfo.ref },
+        ...chatInfo?.parent === undefined ? {} : { parent: chatInfo.parent },
+        ...chatInfo?.rootMessage === undefined ? {} : { rootMessage: chatInfo.rootMessage },
+      },
       seq,
-      ...input.thread === undefined ? {} : { thread: input.thread },
     }
     this.messagesByKey.set(msg.key, msg)
     list.push(msg)
@@ -574,14 +606,45 @@ class FakeImHost {
     return this.sessionsById.get(target) ?? this.sessionsByKey.get(target)
   }
 
+  private recordPublished(chat: string) {
+    if (this.failNextSend !== undefined) {
+      const error = this.failNextSend
+      this.failNextSend = undefined
+      return { status: 'failed' as const, error }
+    }
+    const bot = chat.slice(0, chat.indexOf('|'))
+    const msgNum = this.nextMsgSeq++
+    const msgId = `om_${String(msgNum)}`
+    const stored = this.seedMessage({ chat, id: msgId })
+    return {
+      status: 'confirmed' as const,
+      message: stored,
+      handle: { bot, parts: [{ id: msgId }] },
+    }
+  }
+
   readonly api: ImService = {
     bot: (chat: string) => {
       const botId = chat.includes('|') ? chat.slice(0, chat.indexOf('|')) : chat
+      if (this.threadlessBots.has(botId)) return {}
       return {
-        supports: (cap: string) => !(cap === 'message.thread' && this.threadlessBots.has(botId)),
+        threadChat: (parent, rootId) => {
+          if (parent.type === 'direct' || parent.type === 'thread') return undefined
+          return { id: `${parent.id}#${rootId}`, type: 'thread', parent, rootMessageId: rootId }
+        },
       }
     },
     chat: (key: string) => this.chats.get(key),
+    threadChat: async (parentKey: string, rootMessage: string) => {
+      const parent = this.chats.get(parentKey)
+      if (parent === undefined || parent.ref.type === 'thread') {
+        throw Object.assign(new Error(`Invalid thread parent ${parentKey}`), { name: 'ImError', code: 'access' })
+      }
+      const botId = parent.bot ?? parentKey.slice(0, parentKey.indexOf('|'))
+      if (this.threadlessBots.has(botId) || parent.ref.type === 'direct') return undefined
+      const rootId = rootMessage.includes('|') ? rootMessage.slice(rootMessage.indexOf('|') + 1) : rootMessage
+      return this.addThreadChat(parentKey, rootId)
+    },
     status: () => ({
       bots: [{ id: 'lark:bot' }, { id: 'qq:bot' }],
       sources: [...this.sources.values()],
@@ -596,40 +659,24 @@ class FakeImHost {
         return matched.slice(-limit)
       },
     },
+    markdown: {
+      parse: (source: string) => ({ elements: [{ type: 'p', attrs: {}, children: [{ type: 'text', attrs: { content: source }, children: [] }] }] }),
+    },
+    sendMarkdown: async (chat, text, options) => {
+      this.markdownSends.push({ chat, text, options })
+      return this.recordPublished(chat)
+    },
     send: async (chat, content, options) => {
       this.sends.push({ chat, content, options })
-      if (this.failNextSend !== undefined) {
-        const error = this.failNextSend
-        this.failNextSend = undefined
-        return { status: 'failed', error }
-      }
-      const chatInfo = this.chats.get(chat)
-      const bot = chat.slice(0, chat.indexOf('|'))
-      const msgNum = this.nextMsgSeq++
-      const msgId = `om_${String(msgNum)}`
-      let thread: { id: string; root?: string } | undefined
-      if (options?.thread === true) {
-        const root = options.quote === undefined
-          ? msgId
-          : (options.quote.includes('|') ? options.quote.slice(options.quote.indexOf('|') + 1) : options.quote)
-        thread = { id: `omt_${String(msgNum)}`, root }
-      } else if (typeof options?.thread === 'string') {
-        thread = { id: options.thread }
-      } else if (chatInfo?.ref.type === 'topic') {
-        thread = { id: `omt_topic_${String(msgNum)}`, root: msgId }
-      }
-      const stored = this.seedMessage({ chat, id: msgId, ...thread === undefined ? {} : { thread } })
-      return {
-        status: 'confirmed',
-        message: stored,
-        handle: { bot, parts: [{ id: msgId }] },
-      }
+      return this.recordPublished(chat)
     },
     sessions: {
       of: (sessionId: string) => this.sessionsById.get(sessionId),
       get: (target: string) => this.resolveSession(target),
-      list: (filter?: { owner?: string }) =>
-        [...this.sessionsById.values()].filter(s => filter?.owner === undefined || s.owner === filter.owner),
+      list: (filter?: { owner?: string; chat?: string }) =>
+        [...this.sessionsById.values()].filter(s =>
+          (filter?.owner === undefined || s.owner === filter.owner)
+          && (filter?.chat === undefined || s.chat === filter.chat)),
       trigger: (sessionId: string) => this.triggers.get(sessionId),
       ensure: async (spec: ImSessionSpecLike) => {
         const existing = this.sessionsByKey.get(spec.key)
@@ -639,7 +686,7 @@ class FakeImHost {
           sessionId,
           key: spec.key,
           owner: spec.owner,
-          bindings: spec.bindings.map(b => ({ ...b })),
+          ...spec.chat === undefined ? {} : { chat: spec.chat },
           ...spec.parent === undefined ? {} : { parent: spec.parent },
           composition: spec.composition,
           ...spec.output === undefined ? {} : { output: spec.output },
@@ -647,13 +694,14 @@ class FakeImHost {
         }
         return this.addSession(created)
       },
-      bind: async (target: string, bindings: ImBindingLike[]) => {
+      setChat: async (target: string, chat: string | undefined) => {
         const existing = this.resolveSession(target)
         assert.ok(existing !== undefined, `session ${target} not found`)
-        const updated: ImHostedRecord = { ...existing, bindings: bindings.map(b => ({ ...b })) }
+        const { chat: _prev, ...rest } = existing
+        const updated: ImHostedRecord = { ...rest, ...chat === undefined ? {} : { chat } }
         this.sessionsById.set(updated.sessionId, updated)
         this.sessionsByKey.set(updated.key, updated)
-        this.binds.push({ sessionId: updated.sessionId, bindings: updated.bindings })
+        this.setChats.push({ sessionId: updated.sessionId, chat: updated.chat })
         return updated
       },
       deliver: async (target: string, delivery: ImDeliveryLike) => {
@@ -673,7 +721,7 @@ class FakeImTasks implements ImTasksLike {
   readonly tasks = new Map<string, ImTaskLike>()
   readonly starts: ImTaskStartLike[] = []
   readonly describes: { worker: string; profile: { followThread?: boolean } }[] = []
-  readonly relocates: { worker: string; bindings: ImBindingLike[] }[] = []
+  readonly relocates: { worker: string; chat: string }[] = []
   private nextId = 1
   private readonly im: FakeImHost
   supportRelocate = true
@@ -689,22 +737,21 @@ class FakeImTasks implements ImTasksLike {
   async start(request: ImTaskStartLike): Promise<ImTaskLike> {
     this.starts.push(request)
     const id = this.nextId++
-    const bindings = request.placement?.bindings ?? []
+    const chat = request.placement?.chat ?? ''
     const record = await this.im.api.sessions.ensure!({
       key: `task:${String(id)}`,
       owner: 'session-tasks',
       parent: request.owner,
-      bindings,
+      ...chat === '' ? {} : { chat },
       composition: request.worker ?? DEFAULT_COMPOSITION,
       ...request.output === undefined ? {} : { output: request.output },
     })
-    const home = bindings.find(b => b.home && b.writable) ?? bindings[0]
     const task: ImTaskLike = {
       id,
       session: record.sessionId,
       owner: request.owner,
       title: request.title,
-      chat: home?.chat ?? '',
+      chat,
       ...request.meta === undefined ? {} : { meta: request.meta },
     }
     this.tasks.set(record.sessionId, task)
@@ -725,15 +772,14 @@ class FakeImTasks implements ImTasksLike {
     return updated
   }
 
-  get relocate(): ((worker: string, bindings: ImBindingLike[]) => Promise<ImTaskLike>) | undefined {
+  get relocate(): ((worker: string, chat: string) => Promise<ImTaskLike>) | undefined {
     if (!this.supportRelocate) return undefined
-    return async (worker: string, bindings: ImBindingLike[]) => {
-      this.relocates.push({ worker, bindings })
+    return async (worker: string, chat: string) => {
+      this.relocates.push({ worker, chat })
       const existing = this.tasks.get(worker)
       assert.ok(existing !== undefined, `task ${worker} not found`)
-      await this.im.api.sessions.bind!(worker, bindings)
-      const home = bindings.find(b => b.home && b.writable) ?? bindings[0]
-      const updated: ImTaskLike = { ...existing, chat: home?.chat ?? existing.chat }
+      await this.im.api.sessions.setChat!(worker, chat)
+      const updated: ImTaskLike = { ...existing, chat }
       this.tasks.set(worker, updated)
       return updated
     }
@@ -766,7 +812,6 @@ class FakeImCards implements ImCardsLike {
   private async publishCommon(request: {
     chat: string
     quote?: string
-    thread?: string | true
   }): Promise<PublishedCardLike> {
     if (this.throwNext !== undefined) {
       const err = this.throwNext
@@ -781,14 +826,12 @@ class FakeImCards implements ImCardsLike {
     }
     const sent = await this.im.api.send(request.chat, { type: 'card', id: cardId }, {
       ...request.quote === undefined ? {} : { quote: request.quote },
-      ...request.thread === undefined ? {} : { thread: request.thread },
     })
     return {
       id: cardId,
       status: sent.status,
       ...sent.message?.key === undefined ? {} : { message: sent.message.key },
       ...sent.message?.seq === undefined ? {} : { seq: sent.message.seq },
-      ...sent.message?.thread?.id === undefined ? {} : { thread: sent.message.thread.id },
       ...sent.error === undefined ? {} : { error: sent.error },
     }
   }
@@ -801,7 +844,7 @@ function fullFixture(options: {
   withDispatch?: boolean
   storage?: FakeStorage
   mintingChat?: string
-  mintingThread?: string
+  mintingThreadRoot?: string
 } = {}): {
   im: FakeImHost
   tasks?: FakeImTasks
@@ -819,20 +862,20 @@ function fullFixture(options: {
     sessionId: 'im-router-main',
     key: 'dispatch:chat:lark:bot|oc_main',
     owner: 'dispatch',
-    bindings: [{ chat: 'lark:bot|oc_main', writable: false, home: true }],
+    chat: 'lark:bot|oc_main',
     composition: DEFAULT_COMPOSITION,
   })
-  const mintingChat = options.mintingChat ?? 'lark:bot|oc_main'
+  const baseMintingChat = options.mintingChat ?? 'lark:bot|oc_main'
+  const effectiveMintingChat = options.mintingThreadRoot === undefined
+    ? baseMintingChat
+    : im.addThreadChat(baseMintingChat, options.mintingThreadRoot).key
   const mintingSessionId = 'im-worker-mint'
   im.addSession({
     sessionId: mintingSessionId,
     key: 'task:0',
     owner: 'session-tasks',
     parent: router.sessionId,
-    bindings: [
-      ...options.mintingThread === undefined ? [] : [{ chat: mintingChat, writable: false }],
-      { chat: mintingChat, writable: true, home: true, ...options.mintingThread === undefined ? {} : { thread: options.mintingThread } },
-    ],
+    chat: effectiveMintingChat,
     composition: DEFAULT_COMPOSITION,
     output: 'summary',
   })
@@ -889,12 +932,12 @@ function assertRefusal(value: { ok: boolean } | SelfNotifyRefusal): SelfNotifyRe
   return value as SelfNotifyRefusal
 }
 
-test('upsertSession creates a keyed task session with prompt and steers message on repeat', async () => {
+test('upsertSession creates a keyed task session in a thread chat with prompt and steers message on repeat', async () => {
   const { im, tasks, service, mintingSessionId } = fullFixture()
   const link = await service.link(mintingSessionId)
   const token = handleOf(link.url)
 
-  // First call: key does not exist -> creates with `prompt` (ignoring `message` on create).
+  // First call: key does not exist -> creates with `prompt` (ignoring `message` on create), deriving thread chat.
   const created = upsertReceipt(await service.upsertSession({
     token,
     key: 'incident-42',
@@ -902,13 +945,13 @@ test('upsertSession creates a keyed task session with prompt and steers message 
     message: 'this is only for existing sessions',
     title: 'Alert #42',
     chat: 'oc_ops',
-    thread: 'omt_42',
+    thread: 'om_42',
     followThread: true,
   }))
   assert.equal(created.action, 'created')
   assert.equal(created.key, 'incident-42')
-  assert.equal(created.chat, 'lark:bot|oc_ops')
-  assert.equal(created.thread, 'omt_42')
+  assert.equal(created.chat, 'lark:bot|oc_ops#om_42')
+  assert.equal(created.thread, 'om_42')
   assert.equal(created.moved, false)
   assert.equal(created.taskId, 1)
 
@@ -920,26 +963,23 @@ test('upsertSession creates a keyed task session with prompt and steers message 
   assert.deepEqual(startReq.meta, { by: 'dispatch', selfNotifyKey: 'incident-42' })
   // Worker composition denies main-only tools (`router_reply`) and owner-only task tools, while keeping `add_route_rule`.
   assert.deepEqual(startReq.worker?.restrict?.deny, ['router_reply', 'task_start', 'task_list', 'task_message'])
-  assert.deepEqual(startReq.placement?.bindings, [
-    { chat: 'lark:bot|oc_ops', writable: false },
-    { chat: 'lark:bot|oc_ops', writable: true, home: true, thread: 'omt_42' },
-  ])
+  assert.deepEqual(startReq.placement, { chat: 'lark:bot|oc_ops#om_42' })
   assert.deepEqual(tasks!.describes, [{ worker: created.session, profile: { followThread: true } }])
 
-  // Second call with same key & same placement -> steers `message`, does NOT rebind/relocate.
+  // Second call with same key & same placement -> steers `message`, does NOT relocate or setChat.
   const steered = upsertReceipt(await service.upsertSession({
     token,
     key: 'incident-42',
     prompt: 'should not be used because message is set',
     message: 'CPU spiked to 98%',
     chat: 'lark:bot|oc_ops',
-    thread: 'omt_42',
+    thread: 'om_42',
   }))
   assert.equal(steered.action, 'steered')
   assert.equal(steered.session, created.session)
   assert.equal(steered.moved, false)
   assert.equal(tasks!.relocates.length, 0)
-  assert.equal(im.binds.length, 0)
+  assert.equal(im.setChats.length, 0)
   const lastDelivery = im.deliveries.at(-1)!
   assert.equal(lastDelivery.sessionId, created.session)
   assert.equal(lastDelivery.delivery.mode, 'steer')
@@ -965,7 +1005,7 @@ test('upsertSession moves an existing session across threads, chats, and main ti
     key: 'deploy-1',
     prompt: 'Track deploy #1',
     chat: 'lark:bot|oc_main',
-    thread: 'omt_old',
+    thread: 'om_old',
   }))
 
   // 1) Pure move without message -> relocates to another chat & thread, action = 'moved', no extra steer delivery.
@@ -974,20 +1014,17 @@ test('upsertSession moves an existing session across threads, chats, and main ti
     token,
     key: 'deploy-1',
     chat: 'lark:bot|oc_ops',
-    thread: 'omt_new',
+    thread: 'om_new',
   }))
   assert.equal(movedOnly.action, 'moved')
   assert.equal(movedOnly.moved, true)
-  assert.equal(movedOnly.chat, 'lark:bot|oc_ops')
-  assert.equal(movedOnly.thread, 'omt_new')
+  assert.equal(movedOnly.chat, 'lark:bot|oc_ops#om_new')
+  assert.equal(movedOnly.thread, 'om_new')
   assert.equal(im.deliveries.length, deliveriesBefore)
   assert.equal(tasks!.relocates.length, 1)
-  assert.equal(tasks!.of(created.session)!.chat, 'lark:bot|oc_ops')
-  assert.deepEqual(im.sessionsById.get(created.session)!.bindings, [
-    { chat: 'lark:bot|oc_main', writable: false },
-    { chat: 'lark:bot|oc_ops', writable: false },
-    { chat: 'lark:bot|oc_ops', writable: true, home: true, thread: 'omt_new' },
-  ])
+  assert.equal(tasks!.relocates[0]!.chat, 'lark:bot|oc_ops#om_new')
+  assert.equal(tasks!.of(created.session)!.chat, 'lark:bot|oc_ops#om_new')
+  assert.equal(im.sessionsById.get(created.session)!.chat, 'lark:bot|oc_ops#om_new')
 
   // 2) Move to main timeline (`thread: null`) while steering a message.
   const movedToMain = upsertReceipt(await service.upsertSession({
@@ -1000,35 +1037,27 @@ test('upsertSession moves an existing session across threads, chats, and main ti
   assert.equal(movedToMain.moved, true)
   assert.equal(movedToMain.chat, 'lark:bot|oc_ops')
   assert.equal(movedToMain.thread, undefined)
-  assert.deepEqual(im.sessionsById.get(created.session)!.bindings, [
-    { chat: 'lark:bot|oc_main', writable: false },
-    { chat: 'lark:bot|oc_ops', writable: true, home: true },
-  ])
+  assert.equal(im.sessionsById.get(created.session)!.chat, 'lark:bot|oc_ops')
   const steeredText = (im.deliveries.at(-1)!.delivery.content[0] as { text: string }).text
   assert.match(steeredText, /\[会话位置已更新：chat=lark:bot\|oc_ops（主时间线）\]/)
   assert.match(steeredText, /Summary posted to main timeline$/)
 
-  // 3) Fallback to `im.sessions.bind` when `tasks.relocate` is unavailable.
+  // 3) Fallback to `im.sessions.setChat` when `tasks.relocate` is unavailable.
   tasks!.supportRelocate = false
   const movedWithoutRelocate = upsertReceipt(await service.upsertSession({
     token,
     key: 'deploy-1',
     chat: 'lark:bot|oc_topic',
-    thread: 'omt_topic_9',
+    thread: 'om_topic_9',
     text: 'Moved to topic group',
   }))
   assert.equal(movedWithoutRelocate.moved, true)
-  assert.equal(movedWithoutRelocate.chat, 'lark:bot|oc_topic')
-  assert.equal(movedWithoutRelocate.thread, 'omt_topic_9')
-  // Topic group does not add an extra chat-level read-only binding for the same chat.
-  assert.deepEqual(im.sessionsById.get(created.session)!.bindings, [
-    { chat: 'lark:bot|oc_main', writable: false },
-    { chat: 'lark:bot|oc_ops', writable: false },
-    { chat: 'lark:bot|oc_topic', writable: true, home: true, thread: 'omt_topic_9' },
-  ])
+  assert.equal(movedWithoutRelocate.chat, 'lark:bot|oc_topic#om_topic_9')
+  assert.equal(movedWithoutRelocate.thread, 'om_topic_9')
+  assert.equal(im.sessionsById.get(created.session)!.chat, 'lark:bot|oc_topic#om_topic_9')
 })
 
-test('upsertSession replaces a stale trigger from an old chat with the target thread anchor on move', async () => {
+test('upsertSession replaces a stale trigger from an old chat with the target thread root anchor on move', async () => {
   const { im, service, mintingSessionId } = fullFixture()
   const link = await service.link(mintingSessionId)
   const token = handleOf(link.url)
@@ -1038,13 +1067,13 @@ test('upsertSession replaces a stale trigger from an old chat with the target th
     key: 'move-trigger',
     prompt: 'start here',
     chat: 'lark:bot|oc_main',
-    thread: 'omt_a',
+    thread: 'om_a',
   }))
 
-  // Simulate a human message having previously set a trigger in oc_main / omt_a.
-  const oldTrigger = im.seedMessage({ chat: 'lark:bot|oc_main', id: 'om_old', thread: { id: 'omt_a' } })
+  // Simulate a human message having previously set a trigger in oc_main#om_a.
+  const oldTrigger = im.seedMessage({ chat: 'lark:bot|oc_main#om_a', id: 'om_old' })
   im.triggers.set(created.session, oldTrigger)
-  // Seed a stored anchor message in the target chat/thread.
+  // Seed a stored root message in the target parent chat `oc_ops`.
   const anchor = im.seedMessage({ chat: 'lark:bot|oc_ops', id: 'om_target_root' })
 
   upsertReceipt(await service.upsertSession({
@@ -1107,57 +1136,48 @@ test('upsertSession falls back to im.sessions.ensure when imTasks is not mounted
   assert.equal(first.im.deliveries.length, deliveriesCount)
 })
 
-test('onStored dynamically learns platform thread id for managed sessions and repeated upserts preserve it', async () => {
-  const { im, service, mintingSessionId } = fullFixture({ withTasks: false })
+test('ensureChatWritable matches active sources by (botId, chatId / parentChatId) without deadlocking on stale chatInfo.source', async () => {
+  const { im, service, mintingSessionId } = fullFixture()
   const link = await service.link(mintingSessionId)
   const token = handleOf(link.url)
 
-  const created = upsertReceipt(await service.upsertSession({
+  // Stale `chatInfo.source` referencing a removed rule id still succeeds when an active rule admits `(bot, chat)`.
+  im.addChat('lark:bot|oc_renamed_source', 'group', 'removed-old-source-id')
+  const staleOk = sendReceipt(await service.sendMessage({
     token,
-    key: 'learn-thread',
-    prompt: 'watch thread',
-    chat: 'lark:bot|oc_main',
-    thread: 'om_root_1',
+    chat: 'lark:bot|oc_renamed_source',
+    text: 'hello despite stale source id',
   }))
+  assert.equal(staleOk.chat, 'lark:bot|oc_renamed_source')
 
-  // First platform reply reveals real thread id `omt_real_1` whose root is `om_root_1`.
-  service.onStored({
-    key: 'lark:bot|om_reply_1',
-    chat: { key: 'lark:bot|oc_main' },
-    thread: { id: 'omt_real_1', root: 'om_root_1' },
-  })
-  // Wait a microtask for the serialized bind chain.
-  await new Promise(resolve => setTimeout(resolve, 10))
-
-  const bindingsAfterLearn = im.sessionsById.get(created.session)!.bindings
-  assert.equal(bindingsAfterLearn.some(b => b.writable && b.thread === 'omt_real_1'), true)
-
-  // Repeated upsert specifying either `om_root_1` or `omt_real_1` preserves both without relocating.
-  const bindsBefore = im.binds.length
-  const r1 = upsertReceipt(await service.upsertSession({
+  // Thread chat whose parent is admitted by a chat-allowlisted active source succeeds via `parentChatId`.
+  im.sources.clear()
+  im.sources.set('allow-parent', { id: 'allow-parent', bot: 'lark:bot', chats: ['oc_ops'], writable: true })
+  const thread = im.addThreadChat('lark:bot|oc_ops', 'om_parent_admitted')
+  im.chats.set(thread.key, { ...thread, source: 'stale-thread-source' })
+  const threadOk = sendReceipt(await service.sendMessage({
     token,
-    key: 'learn-thread',
-    chat: 'lark:bot|oc_main',
-    thread: 'om_root_1',
-    message: 'tick 1',
+    chat: thread.key,
+    text: 'reply in parent-admitted thread',
   }))
-  const r2 = upsertReceipt(await service.upsertSession({
+  assert.equal(threadOk.chat, thread.key)
+  assert.equal(threadOk.threadId, 'om_parent_admitted')
+
+  // Chat no longer matched by any active source is refused with 403.
+  const unadmitted = assertRefusal(await service.sendMessage({
     token,
-    key: 'learn-thread',
     chat: 'lark:bot|oc_main',
-    thread: 'omt_real_1',
-    message: 'tick 2',
+    text: 'no active source',
   }))
-  assert.equal(r1.moved, false)
-  assert.equal(r2.moved, false)
-  assert.equal(im.binds.length, bindsBefore)
+  assert.equal(unadmitted.status, 403)
+  assert.equal(unadmitted.code, 'chat-not-admitted')
 })
 
-test('sendMessage publishes markdown text and IM cards, creates threads on the spot, and binds cleanly into upsertSession', async () => {
-  // Minting session lives inside thread `omt_mint` so we also verify `createThread: true` never inherits it!
+test('sendMessage uses sendMarkdown (or markdown.parse fallback without <markdown> nodes) and binds threads cleanly into upsertSession', async () => {
+  // Minting session lives inside thread `oc_main#om_mint` so we also verify `createThread: true` never inherits it!
   const { im, cards, service, mintingSessionId } = fullFixture({
     mintingChat: 'lark:bot|oc_main',
-    mintingThread: 'omt_mint',
+    mintingThreadRoot: 'om_mint',
   })
   const link = await service.link(mintingSessionId)
   const token = handleOf(link.url)
@@ -1176,6 +1196,7 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
   }))
   assert.equal(cardThread.status, 'confirmed')
   assert.equal(cardThread.chat, 'lark:bot|oc_ops')
+  assert.equal(cardThread.threadChat, 'lark:bot|oc_ops#om_1')
   assert.ok(cardThread.cardId?.startsWith('card-'))
   assert.equal(cardThread.messageId, 'om_1')
   assert.equal(cardThread.messageKey, 'lark:bot|om_1')
@@ -1184,11 +1205,12 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
   assert.equal(cardThread.seq, 1)
 
   const inlineCall = cards!.inlineCalls[0]!
-  assert.equal(inlineCall.grant, false)
+  assert.equal('grant' in inlineCall, false)
+  assert.equal('thread' in inlineCall, false)
+  assert.equal(inlineCall.chat, 'lark:bot|oc_ops') // Top-level on main timeline, NOT `oc_main#om_mint`!
   assert.equal(inlineCall.typecheck, true)
   assert.equal(inlineCall.rehearse, true)
   assert.equal(inlineCall.useSessionFiles, true)
-  assert.equal(inlineCall.thread, undefined) // Top-level on main timeline, NOT `omt_mint`!
   assert.deepEqual(inlineCall.props, { severity: 'P1' })
   assert.deepEqual(inlineCall.requester, { id: 'ou_admin', name: 'Admin' })
   assert.ok(inlineCall.operationId)
@@ -1202,10 +1224,10 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
     prompt: 'Handle P1 incident opened by card',
   }))
   assert.equal(upserted.action, 'created')
-  assert.equal(upserted.chat, 'lark:bot|oc_ops')
+  assert.equal(upserted.chat, 'lark:bot|oc_ops#om_1')
   assert.equal(upserted.thread, 'om_1')
 
-  // 3) Send a file-based IM card attributed to that upserted session via `sessionKey` (inheriting its chat & thread).
+  // 3) Send a file-based IM card attributed to that upserted session via `sessionKey` (inheriting its thread chat).
   const followCard = sendReceipt(await service.sendMessage({
     token,
     sessionKey: 'p1-incident',
@@ -1215,17 +1237,18 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
       typecheck: false,
     },
   }))
-  assert.equal(followCard.chat, 'lark:bot|oc_ops')
+  assert.equal(followCard.chat, 'lark:bot|oc_ops#om_1')
+  assert.equal(followCard.threadChat, 'lark:bot|oc_ops#om_1')
   assert.equal(followCard.threadId, 'om_1')
   assert.equal(cards!.fileCalls.length, 1)
   assert.equal(cards!.fileCalls[0]!.path, 'cards/status.tsx')
   assert.equal(cards!.fileCalls[0]!.session, upserted.session)
-  assert.equal(cards!.fileCalls[0]!.chat, 'lark:bot|oc_ops')
-  assert.equal(cards!.fileCalls[0]!.thread, 'om_1')
-  assert.equal(cards!.fileCalls[0]!.grant, false)
+  assert.equal(cards!.fileCalls[0]!.chat, 'lark:bot|oc_ops#om_1')
+  assert.equal('thread' in cards!.fileCalls[0]!, false)
+  assert.equal('grant' in cards!.fileCalls[0]!, false)
   assert.equal(cards!.fileCalls[0]!.typecheck, false)
 
-  // 4) Create a thread on an existing message via `quote` (#seq) + `createThread: true`.
+  // 4) Create a thread on an existing message via `quote` (#seq) + `createThread: true` -> sends markdown into child thread chat.
   const quotedThread = sendReceipt(await service.sendMessage({
     token,
     chat: 'lark:bot|oc_ops',
@@ -1233,28 +1256,34 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
     createThread: true,
     text: 'Opening thread under #1',
   }))
+  assert.equal(quotedThread.chat, 'lark:bot|oc_ops#om_1')
+  assert.equal(quotedThread.threadChat, 'lark:bot|oc_ops#om_1')
   assert.equal(quotedThread.rootMessageId, 'om_1')
-  assert.match(quotedThread.threadId ?? '', /^omt_/)
-  assert.equal(im.sends.at(-1)!.options?.quote, 'lark:bot|om_1')
-  assert.equal(im.sends.at(-1)!.options?.thread, true)
+  assert.equal(quotedThread.threadId, 'om_1')
+  assert.equal(im.markdownSends.at(-1)!.chat, 'lark:bot|oc_ops#om_1')
+  assert.equal(im.markdownSends.at(-1)!.text, 'Opening thread under #1')
+  assert.equal(im.markdownSends.at(-1)!.options?.quote, 'lark:bot|om_1')
 
-  // 5) Create a thread in a topic group returns platform's `omt_topic_*` immediately.
+  // 5) Create a thread in a topic group derives child thread chat immediately.
   const topicThread = sendReceipt(await service.sendMessage({
     token,
     chat: 'lark:bot|oc_topic',
     createThread: true,
     text: 'New topic post',
   }))
-  assert.match(topicThread.threadId ?? '', /^omt_topic_/)
+  assert.equal(topicThread.chat, 'lark:bot|oc_topic')
+  assert.equal(topicThread.threadChat, `lark:bot|oc_topic#${topicThread.messageId!}`)
   assert.equal(topicThread.rootMessageId, topicThread.messageId)
+  assert.equal(topicThread.threadId, topicThread.messageId)
 
-  // 6) Explicit `thread` accepts a full `messageKey` (`lark:bot|om_1`) or `#seq` or `null` (main timeline).
+  // 6) Explicit `thread` accepts a full `messageKey` (`lark:bot|om_1`) or `null` (main timeline).
   const byKey = sendReceipt(await service.sendMessage({
     token,
     chat: 'lark:bot|oc_ops',
     thread: cardThread.messageKey!,
     text: 'Reply by messageKey',
   }))
+  assert.equal(byKey.chat, 'lark:bot|oc_ops#om_1')
   assert.equal(byKey.threadId, 'om_1')
   const onMain = sendReceipt(await service.sendMessage({
     token,
@@ -1263,7 +1292,26 @@ test('sendMessage publishes markdown text and IM cards, creates threads on the s
   }))
   assert.equal(onMain.chat, 'lark:bot|oc_main')
   assert.equal(onMain.threadId, undefined)
-  assert.equal(im.sends.at(-1)!.options?.thread, undefined)
+  assert.equal(im.markdownSends.at(-1)!.chat, 'lark:bot|oc_main')
+
+  // 7) Fallback when `sendMarkdown` is absent uses `im.markdown.parse` + `im.send` (never constructs `<markdown>` nodes).
+  const sendsBefore = im.sends.length
+  const prevSendMarkdown = im.api.sendMarkdown
+  ;(im.api as { sendMarkdown?: unknown }).sendMarkdown = undefined
+  try {
+    const parsedFallback = sendReceipt(await service.sendMessage({
+      token,
+      chat: 'lark:bot|oc_ops',
+      text: '**bold fallback**',
+    }))
+    assert.equal(parsedFallback.chat, 'lark:bot|oc_ops')
+    assert.equal(im.sends.length, sendsBefore + 1)
+    const sentTree = im.sends.at(-1)!.content as { type: string }[]
+    assert.equal(Array.isArray(sentTree), true)
+    assert.equal(sentTree.some(node => node.type === 'markdown'), false)
+  } finally {
+    ;(im.api as { sendMarkdown?: unknown }).sendMarkdown = prevSendMarkdown
+  }
 })
 
 test('upsertSession and sendMessage enforce validation, read-only sources, thread support, and card errors', async () => {
@@ -1414,7 +1462,7 @@ test('HTTP routes serve /sessions/upsert and /messages over real HTTP, validatin
 test('self_notify_link tool exposes endpoints, defaultChat and defaultThread', async () => {
   const { service, mintingSessionId } = fullFixture({
     mintingChat: 'lark:bot|oc_ops',
-    mintingThread: 'omt_ctx',
+    mintingThreadRoot: 'om_ctx',
   })
   const tools = new RecordingTools()
   applySelfNotifyTool(tools, service, 60_000)
@@ -1432,8 +1480,8 @@ test('self_notify_link tool exposes endpoints, defaultChat and defaultThread', a
   assert.equal(value.endpoints.notify, value.url)
   assert.equal(value.endpoints.upsertSession, `${value.url}/sessions/upsert`)
   assert.equal(value.endpoints.sendMessage, `${value.url}/messages`)
-  assert.equal(value.defaultChat, 'lark:bot|oc_ops')
-  assert.equal(value.defaultThread, 'omt_ctx')
+  assert.equal(value.defaultChat, 'lark:bot|oc_ops#om_ctx')
+  assert.equal(value.defaultThread, 'om_ctx')
   assert.match(value.note, /createThread/)
   assert.match(value.note, /upsertSession/)
 })

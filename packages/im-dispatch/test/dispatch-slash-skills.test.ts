@@ -184,9 +184,12 @@ test('@小助手 /产品需求 opens a new worker directly, injects skill conten
   assert.equal(deliveries[1]!.delivery.mode, 'inject')
   assert.match(deliveries[1]!.text, /<im-auth-auto capabilities="issue-tracker" \/>/)
 
-  // Auto-auth card was requested with the skill's capabilities and authReason.
+  // Auto-auth card was requested with the skill's capabilities, worker's derived Thread Chat, and authReason.
   assert.equal(authRequests.length, 1)
   assert.equal(authRequests[0]!.sessionId, task.session)
+  assert.equal(authRequests[0]!.chat, task.chat)
+  assert.equal(task.chat, `${CHAT_KEY}#${message.key.split('|')[1]}`)
+  assert.equal('thread' in authRequests[0]!, false)
   assert.deepEqual(authRequests[0]!.capabilities, ['issue-tracker'])
   assert.equal(authRequests[0]!.reason, '用于查询工单系统元数据、查重并创建工作项')
   assert.equal(authRequests[0]!.quote, message.key)

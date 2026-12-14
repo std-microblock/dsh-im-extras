@@ -24,7 +24,10 @@ function createService(extraServices: Record<string, unknown> = {}): {
   const api = new ImCardsService(ctx, Config({}))
   const published: PublishRequest[] = []
   const rehearsed: RehearseRequest[] = []
-  api.cards.rehearse = async (req: RehearseRequest) => { rehearsed.push(req) }
+  api.cards.rehearse = async (req: RehearseRequest) => {
+    rehearsed.push(req)
+    return { notes: [] }
+  }
   api.cards.publish = async (req: PublishRequest): Promise<PublishedCard> => {
     published.push(req)
     return {
@@ -32,34 +35,33 @@ function createService(extraServices: Record<string, unknown> = {}): {
       status: 'confirmed',
       message: 'lark:bot|om_99' as ImMessageKey,
       seq: 7,
-      thread: req.thread === true ? 'omt_99' : (typeof req.thread === 'string' ? req.thread : undefined),
     }
   }
   return { api, published, rehearsed }
 }
 
-test('ImCardsService.publishInline supports thread: true, typecheck, rehearse, and returns seq/thread', async () => {
+test('ImCardsService.publishInline supports quote, cwd, typecheck, rehearse, and returns seq', async () => {
   const { api, published, rehearsed } = createService()
 
   const result = await api.publishInline({
     source: 'export default () => <message><title>Hi</title></message>',
     session: 's1' as SessionId,
-    chat: 'lark:bot|oc_1' as ImChatKey,
+    chat: 'lark:bot|oc_1#om_root' as ImChatKey,
     quote: 'lark:bot|om_1' as ImMessageKey,
-    thread: true,
-    grant: false,
+    cwd: '/work',
     typecheck: true,
     rehearse: true,
   })
 
   assert.equal(result.id, 'card-1')
   assert.equal(result.seq, 7)
-  assert.equal(result.thread, 'omt_99')
   assert.equal(rehearsed.length, 1)
+  assert.equal(rehearsed[0]!.chat, 'lark:bot|oc_1#om_root')
+  assert.equal(rehearsed[0]!.cwd, '/work')
   assert.equal(published.length, 1)
-  assert.equal(published[0]!.thread, true)
+  assert.equal(published[0]!.chat, 'lark:bot|oc_1#om_root')
   assert.equal(published[0]!.quote, 'lark:bot|om_1')
-  assert.equal(published[0]!.grant, false)
+  assert.equal(published[0]!.cwd, '/work')
 
   await assert.rejects(
     api.publishInline({
@@ -72,7 +74,7 @@ test('ImCardsService.publishInline supports thread: true, typecheck, rehearse, a
   )
 })
 
-test('ImCardsService.publishFile loads a workspace .tsx card, rehearses it, and forwards thread/grant', async () => {
+test('ImCardsService.publishFile loads a workspace .tsx card, rehearses it, and publishes into target chat', async () => {
   const files: Record<string, string> = {
     '/work/cards/alert.tsx': 'import { Title } from "./title.tsx"\nexport default ({ label }: { label: string }) => <message><Title text={label} /></message>',
     '/work/cards/title.tsx': 'export const Title = ({ text }: { text: string }) => <title>{text}</title>',
@@ -95,18 +97,14 @@ test('ImCardsService.publishFile loads a workspace .tsx card, rehearses it, and 
     path: 'cards/alert.tsx',
     props: { label: 'P1' },
     session: 's1' as SessionId,
-    chat: 'lark:bot|oc_1' as ImChatKey,
-    thread: 'omt_42',
-    grant: false,
+    chat: 'lark:bot|oc_1#omt_42' as ImChatKey,
   })
 
   assert.equal(result.id, 'card-1')
   assert.equal(result.seq, 7)
-  assert.equal(result.thread, 'omt_42')
   assert.equal(rehearsed.length, 1)
   assert.equal(published.length, 1)
   assert.equal(published[0]!.cwd, '/work')
-  assert.equal(published[0]!.thread, 'omt_42')
-  assert.equal(published[0]!.grant, false)
+  assert.equal(published[0]!.chat, 'lark:bot|oc_1#omt_42')
   assert.deepEqual(published[0]!.props, { label: 'P1' })
 })

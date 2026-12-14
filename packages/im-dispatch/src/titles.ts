@@ -65,7 +65,16 @@ export function formatRouterSessionTitle(
   if (key.startsWith(DISPATCHER_CHAT_PREFIX)) {
     const chatKey = key.slice(DISPATCHER_CHAT_PREFIX.length)
     const info = getChatInfo(chatKey)
-    const label = cleanTitleText(info?.name ?? '', 40) || shortPlatformId(splitKey(chatKey).id)
+    const { bot, id } = splitKey(chatKey)
+    const hash = id.lastIndexOf('#')
+    if (info?.type === 'thread' || hash > 0) {
+      const parentId = hash > 0 ? id.slice(0, hash) : id
+      const rootId = hash > 0 ? id.slice(hash + 1) : ''
+      const parentInfo = bot && hash > 0 ? getChatInfo(`${bot}|${parentId}`) : undefined
+      const label = cleanTitleText(info?.name ?? parentInfo?.name ?? '', 36) || shortPlatformId(parentId)
+      return rootId ? `[话题路由] ${label} · #${shortPlatformId(rootId)}` : `[话题路由] ${label}`
+    }
+    const label = cleanTitleText(info?.name ?? '', 40) || shortPlatformId(id)
     if (info?.type === 'direct' || info?.type === 'private') return `[私聊] ${label}`
     return `[群路由] ${label}`
   }

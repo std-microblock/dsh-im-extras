@@ -20,23 +20,17 @@ import type { DomainLike, KvTableLike } from './types.ts'
 export interface DispatchChat {
   /** Admitting source of the first message seen in the chat. */
   source: string
-  /** Platform chat type (`direct` | `group` | `topic`). */
+  /** Platform chat type (`direct` | `group` | `topic` | `thread`). */
   type: string
   /** Cached human-readable display name of the chat (group title or DM contact name). */
   name?: string
   firstSeenAt: number
-  /** Highest per-chat message seq delivered to this chat's regular router (`dispatch:chat:<chatKey>`). */
+  /** Highest per-chat message seq delivered to this chat's router (`dispatch:chat:<chatKey>`). */
   deliveredSeq?: number
-  /** Highest per-chat message seq delivered per topic thread on topic-mode chats. */
-  topicCursors?: Record<string, number>
-  /** Last seen `task.updatedAt` by task ID (`String(task.id)`) for this chat's regular router. */
+  /** Last seen `task.updatedAt` by task ID (`String(task.id)`) for this chat's router. */
   deliveredTasks?: Record<string, number>
   /** Inclusive lower-bound floor when pruning old entries from `deliveredTasks`. */
   deliveredTaskFloorId?: number
-  /** Last seen `task.updatedAt` per topic thread on topic-mode chats. */
-  topicTaskCursors?: Record<string, Record<string, number>>
-  /** Per-thread pruning floors for `topicTaskCursors`. */
-  topicTaskFloorIds?: Record<string, number>
   /** When unaddressed messages wake this chat's Router: `'mention'`, `'watch'` (default), or `'auto'`. */
   wakeMode?: 'mention' | 'watch' | 'auto'
   /** Whether ambient wakes may call `router_reply` (`'mention_only'` default vs `'proactive'`). */
@@ -47,6 +41,11 @@ export interface DispatchChat {
   watchNote?: string
   /** Guidelines governing proactive `router_reply` when `replyMode === 'proactive'`. */
   replyPolicy?: string
+}
+
+/** Extra chats explicitly routed to one task worker (persisted across restarts). */
+export interface TaskChatsRecord {
+  chats: string[]
 }
 
 /** One route rule: the task worker it delivers to, its expression and how it treats the dispatcher's delivery. */
@@ -61,22 +60,25 @@ export interface RouteRule {
   updatedAt: number
 }
 
+// Legacy topic-mode cursor fields (`topicCursors`, `topicTaskCursors`, `topicTaskFloorIds`) from older stored records
+// are stripped automatically by `z.object` on load.
 const chatSchema = z.object({
   source: z.string(),
   type: z.string(),
   name: z.exactOptional(z.string()),
   firstSeenAt: z.number(),
   deliveredSeq: z.exactOptional(z.number().int().nonnegative()),
-  topicCursors: z.exactOptional(z.record(z.string(), z.number().int().nonnegative())),
   deliveredTasks: z.exactOptional(z.record(z.string(), z.number())),
   deliveredTaskFloorId: z.exactOptional(z.number().int().nonnegative()),
-  topicTaskCursors: z.exactOptional(z.record(z.string(), z.record(z.string(), z.number()))),
-  topicTaskFloorIds: z.exactOptional(z.record(z.string(), z.number().int().nonnegative())),
   wakeMode: z.exactOptional(z.enum(['mention', 'watch', 'auto'])),
   replyMode: z.exactOptional(z.enum(['mention_only', 'proactive'])),
   watchTopics: z.exactOptional(z.array(z.string())),
   watchNote: z.exactOptional(z.string()),
   replyPolicy: z.exactOptional(z.string()),
+})
+
+const taskChatsSchema = z.object({
+  chats: z.array(z.string()),
 })
 
 const ruleSchema = z.object({
@@ -117,6 +119,7 @@ export const dispatchDomain = {
     chats: { valueSchema: chatSchema },
     rules: { valueSchema: ruleSchema },
     settings: { valueSchema: settingsSchema },
+    task_chats: { valueSchema: taskChatsSchema },
   },
 } as const
 
@@ -126,6 +129,7 @@ export interface DispatchStore {
   chats: KvTableLike<DispatchChat>
   rules: KvTableLike<RouteRule>
   settings: KvTableLike<PromptOverrides>
+  taskChats: KvTableLike<TaskChatsRecord>
   close(): Promise<void>
 }
 
@@ -141,6 +145,7 @@ export function dispatchStore(domain: DomainLike): DispatchStore {
     chats: domain.table('chats') as KvTableLike<DispatchChat>,
     rules: domain.table('rules') as KvTableLike<RouteRule>,
     settings: domain.table('settings') as KvTableLike<PromptOverrides>,
+    taskChats: domain.table('task_chats') as KvTableLike<TaskChatsRecord>,
     close: () => domain.close(),
   }
 }

@@ -203,6 +203,8 @@ export function mergeStickersConfig(base: StickersConfig, saved: StickersConfigO
 /** What a rule is matched against. */
 export interface StickerSubject {
   chat: string
+  /** Enclosing parent chat key when `chat` is a child thread chat. */
+  parent?: string | undefined
   source?: string | undefined
   bot?: string | undefined
 }
@@ -217,13 +219,16 @@ export interface StickerSubject {
 export function autoFor(config: StickersConfig, subject: StickerSubject, override?: Partial<AutoConfig>): AutoConfig {
   let auto: AutoConfig = { ...config.auto }
   const bare = subject.chat.includes('|') ? subject.chat.slice(subject.chat.indexOf('|') + 1) : subject.chat
+  const parentBare = subject.parent === undefined
+    ? undefined
+    : subject.parent.includes('|') ? subject.parent.slice(subject.parent.indexOf('|') + 1) : subject.parent
   const listed = (list: string[] | undefined, ...values: (string | undefined)[]): boolean =>
     list === undefined || list.length === 0 || values.some(value => value !== undefined && list.includes(value))
   const botListed = (list: string[] | undefined): boolean =>
     list === undefined || list.length === 0
     || list.some(entry => subject.bot !== undefined && (entry === subject.bot || (entry.endsWith(':') && subject.bot.startsWith(entry))))
   for (const rule of config.rules) {
-    if (!listed(rule.chats, subject.chat, bare) || !listed(rule.sources, subject.source) || !botListed(rule.bots)) continue
+    if (!listed(rule.chats, subject.chat, bare, subject.parent, parentBare) || !listed(rule.sources, subject.source) || !botListed(rule.bots)) continue
     auto = { ...auto, ...definedOf(rule.auto) }
   }
   return { ...auto, ...definedOf(override) }

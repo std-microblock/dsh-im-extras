@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Context } from '@deepseek-ai/cordis'
-import { ImError, type ImApi, type ImBinding, type ImChatKey, type ImSessionRecord } from '@deepseek-ai/dsh-im'
+import { ImError, type ImApi, type ImChatKey, type ImMessage, type ImSessionRecord, type ImSessionSpec } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { Config, ImTaskHost, imTasksDomain, type SessionTasksConfig } from '../src/index.ts'
+import { Config, ImTaskHost, defaultPlacement, imTasksDomain, type SessionTasksConfig } from '../src/index.ts'
 import { applyTools } from '../src/tools.ts'
 
 interface ToolEntry {
@@ -40,6 +40,7 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
   }
   const sessions = new Map<string, ImSessionRecord>()
   const byKey = new Map<string, ImSessionRecord>()
+  const triggers = new Map<SessionId, ImMessage>()
   const deliveries: Array<{ session: SessionId; mode: string; id: string; content?: unknown; trigger?: unknown; header?: string }> = []
   let failBatchCapacityOnce = false
   let seq = 1
@@ -50,18 +51,17 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
     sessions: {
       get: (idOrKey: string) => sessions.get(idOrKey) ?? byKey.get(idOrKey),
       of: (id: SessionId) => sessions.get(id),
-      ensure: async (spec: {
-        key: string
-        owner: string
-        composition: ImSessionRecord['composition']
-        bindings: ImBinding[]
-        parent?: SessionId
-        output?: string
-        meta?: Record<string, unknown>
-      }) => {
+      forChat: (chat: ImChatKey) => [...sessions.values()].filter(record => record.chat === chat),
+      ensure: async (spec: ImSessionSpec) => {
         const existing = byKey.get(spec.key)
         if (existing !== undefined) {
-          const updated: ImSessionRecord = { ...existing, bindings: spec.bindings }
+          const updated: ImSessionRecord = {
+            ...existing,
+            composition: spec.composition,
+            ...spec.chat === undefined ? {} : { chat: spec.chat },
+            ...spec.output === undefined ? {} : { output: spec.output },
+            ...spec.meta === undefined ? {} : { meta: spec.meta },
+          }
           sessions.set(updated.sessionId, updated)
           byKey.set(updated.key, updated)
           return updated
@@ -72,7 +72,10 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
           key: spec.key,
           owner: spec.owner,
           composition: spec.composition,
-          bindings: spec.bindings,
+          generation: 1,
+          createdAt: Date.now(),
+          lastActiveAt: Date.now(),
+          ...spec.chat === undefined ? {} : { chat: spec.chat },
           ...spec.parent === undefined ? {} : { parent: spec.parent },
           ...spec.output === undefined ? {} : { output: spec.output },
           ...spec.meta === undefined ? {} : { meta: spec.meta },
@@ -96,14 +99,16 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
         })
         return { accepted: true }
       },
-      bind: async (target: SessionId | string, bindings: ImBinding[]) => {
+      setChat: async (target: SessionId | string, chat: ImChatKey | undefined) => {
         const current = sessions.get(target) ?? byKey.get(target)
         if (current === undefined) throw new ImError('access', `No session ${target}`)
-        const updated: ImSessionRecord = { ...current, bindings }
+        const { chat: _old, ...rest } = current
+        const updated: ImSessionRecord = { ...rest, ...chat === undefined ? {} : { chat } }
         sessions.set(updated.sessionId, updated)
         byKey.set(updated.key, updated)
+        return updated
       },
-      trigger: () => undefined,
+      trigger: (sessionId: SessionId) => triggers.get(sessionId),
     },
     format: async () => [{ type: 'text' as const, text: 'formatted' }],
   } as unknown as ImApi
@@ -133,6 +138,7 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
     im,
     sessions,
     byKey,
+    triggers,
     deliveries,
     emitted,
     tables,
@@ -161,7 +167,7 @@ describe('ImTaskHost describe & shared router ownership', () => {
       key: 'dispatch:chat:c1',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+      chat: 'c1' as ImChatKey,
     })
     const task = await env.host.start({
       owner: router.sessionId,
@@ -210,7 +216,7 @@ describe('ImTaskHost describe & shared router ownership', () => {
       key: 'dispatch:chat:c1',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+      chat: 'c1' as ImChatKey,
     })
     const task = await env.host.start({ owner: router.sessionId, title: 'Feature X', brief: 'Implement X' })
     const tool = env.registeredTools.get('task_describe')!
@@ -245,25 +251,25 @@ describe('ImTaskHost describe & shared router ownership', () => {
       key: 'dispatch:chat:c1',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+      chat: 'c1' as ImChatKey,
     })
     const routerB = await env.im.sessions.ensure({
       key: 'dispatch:chat:c2',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c2' as ImChatKey, writable: false, home: true }],
+      chat: 'c2' as ImChatKey,
     })
     const convA = await env.im.sessions.ensure({
       key: 'conv:1',
       owner: 'conversation',
       composition: COMP,
-      bindings: [{ chat: 'c3' as ImChatKey, writable: true, home: true }],
+      chat: 'c3' as ImChatKey,
     })
     const convB = await env.im.sessions.ensure({
       key: 'conv:2',
       owner: 'conversation',
       composition: COMP,
-      bindings: [{ chat: 'c4' as ImChatKey, writable: true, home: true }],
+      chat: 'c4' as ImChatKey,
     })
 
     const sharedTask = await env.host.start({ owner: routerA.sessionId, title: 'Shared', brief: 'Work' })
@@ -294,39 +300,69 @@ describe('ImTaskHost describe & shared router ownership', () => {
     )
   })
 
-  it('relocate() rebinds the worker session and updates task.chat', async () => {
+  it('defaultPlacement prefers trigger chat, falls back to owner.chat, and rejects chatless owners', async () => {
+    const env = makeHarness()
+    await env.open()
+    const owner = await env.im.sessions.ensure({
+      key: 'dispatch:chat:c1',
+      owner: 'dispatch',
+      composition: COMP,
+      chat: 'c1' as ImChatKey,
+    })
+    assert.deepEqual(defaultPlacement(env.im.sessions, owner), { chat: 'c1' })
+
+    const trigger = {
+      key: 'b1|m1',
+      seq: 1,
+      chat: { key: 'c1#m1' as ImChatKey, bot: 'b1', ref: { id: 'c1#m1', type: 'thread' }, source: 'test' },
+      sender: { id: 'u1', self: false },
+      content: { type: 'message', attrs: {}, children: [] },
+      text: 'hi',
+      mentions: { self: true, all: false, users: [] },
+      addressed: true,
+      time: 1000,
+      via: 'platform',
+    } as unknown as ImMessage
+    env.triggers.set(owner.sessionId, trigger)
+    assert.deepEqual(defaultPlacement(env.im.sessions, owner), { chat: 'c1#m1', trigger })
+
+    const chatless = await env.im.sessions.ensure({
+      key: 'dispatch:chatless',
+      owner: 'dispatch',
+      composition: COMP,
+    })
+    assert.throws(
+      () => defaultPlacement(env.im.sessions, chatless),
+      (error: unknown) => error instanceof ImError && error.code === 'access',
+    )
+  })
+
+  it('relocate() updates the worker session chat via setChat and updates task.chat', async () => {
     const env = makeHarness()
     await env.open()
     const router = await env.im.sessions.ensure({
       key: 'dispatch:chat:c1',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+      chat: 'c1' as ImChatKey,
     })
     const task = await env.host.start({
       owner: router.sessionId,
       title: 'Incident #42',
       brief: 'Check c1',
-      placement: { bindings: [{ chat: 'c1' as ImChatKey, writable: true, home: true, thread: 'om_1' }] },
+      placement: { chat: 'c1#om_1' as ImChatKey },
     })
-    assert.equal(task.chat, 'c1')
+    assert.equal(task.chat, 'c1#om_1')
+    assert.equal(env.sessions.get(task.session)?.chat, 'c1#om_1')
 
-    const relocated = await env.host.relocate(task.session, [
-      { chat: 'c1' as ImChatKey, writable: false },
-      { chat: 'c2' as ImChatKey, writable: false },
-      { chat: 'c2' as ImChatKey, writable: true, home: true, thread: 'om_2' },
-    ])
-    assert.equal(relocated.chat, 'c2')
-    assert.equal(env.host.of(task.session)?.chat, 'c2')
-    assert.deepEqual(env.sessions.get(task.session)?.bindings, [
-      { chat: 'c1' as ImChatKey, writable: false },
-      { chat: 'c2' as ImChatKey, writable: false },
-      { chat: 'c2' as ImChatKey, writable: true, home: true, thread: 'om_2' },
-    ])
+    const relocated = await env.host.relocate(task.session, 'c2#om_2' as ImChatKey)
+    assert.equal(relocated.chat, 'c2#om_2')
+    assert.equal(env.host.of(task.session)?.chat, 'c2#om_2')
+    assert.equal(env.sessions.get(task.session)?.chat, 'c2#om_2')
     assert.equal(env.emitted.filter(entry => entry.event === 'im/task/updated').length, 1)
 
     await assert.rejects(
-      () => env.host.relocate(task.session, []),
+      () => env.host.relocate(task.session, '' as ImChatKey),
       (error: unknown) => error instanceof ImError && error.code === 'configuration',
     )
   })
@@ -338,7 +374,7 @@ describe('ImTaskHost describe & shared router ownership', () => {
       key: 'dispatch:chat:c1',
       owner: 'dispatch',
       composition: COMP,
-      bindings: [{ chat: 'c1' as ImChatKey, writable: false, home: true }],
+      chat: 'c1' as ImChatKey,
     })
     const task = await env.host.start({ owner: router.sessionId, title: 'Batch', brief: 'Start' })
     const makeMsg = (key: string, seq: number, addressed: boolean) => ({

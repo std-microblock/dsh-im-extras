@@ -10,18 +10,16 @@ export interface Logger {
   error(format: string, ...args: unknown[]): void
 }
 
-export interface ImBindingLike {
-  chat: string
-  writable: boolean
-  home?: boolean
-  thread?: string
+export interface ImChatLike {
+  readonly key: string
+  readonly parent?: string
 }
 
 export interface ImSessionRecordLike {
   sessionId: string
   key: string
   owner: string
-  bindings: readonly ImBindingLike[]
+  chat?: string
   parent?: string
   output?: string
   composition?: { provider: string; model: string }
@@ -94,6 +92,7 @@ export interface ImServiceLike {
   readonly sessions: {
     get?(keyOrId: string): ImSessionRecordLike | undefined
   }
+  chat?(key: string): ImChatLike | undefined
 }
 
 export interface LiveSessionLike {

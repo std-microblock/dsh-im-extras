@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ResolvedSelfNotifySettings } from './config.ts'
 import type {
-  DispatchServiceLike, ImCardsLike, ImService, ImStoredMessage, ImTasksLike,
+  DispatchServiceLike, ImCardsLike, ImService, ImTasksLike,
   Logger, StorageDomainLike, ToolsLike,
 } from './types.ts'
 import { createSelfNotifyRoute } from './route.ts'
@@ -49,9 +49,6 @@ export function applySelfNotify(ctx: Context, settings: ResolvedSelfNotifySettin
       storageDomain: settings.storageDomain,
     })
     scoped.effect(() => () => { void service.dispose() }, 'im-self-notify: key store')
-    if (typeof scoped.on === 'function') {
-      scoped.on('im/stored', (message) => { service.onStored(message as ImStoredMessage) })
-    }
     const webServer = scoped.get('webServer') as WebServerLike | undefined
     const tools = scoped.get('tools') as ToolsLike | undefined
     if (webServer === undefined || tools === undefined) {

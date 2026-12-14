@@ -24,6 +24,8 @@ export interface ImChatLike {
   key: string
   bot: string
   ref: ChatRefLike
+  parent?: string
+  rootMessage?: string
   source: string
 }
 
@@ -31,22 +33,14 @@ export interface ImMessageLike {
   key: string
   seq: number
   chat: ImChatLike
-  thread?: { id: string; root?: string }
   sender: { id: string; name?: string; self: boolean }
-}
-
-export interface ImBindingLike {
-  chat: string
-  writable: boolean
-  home?: boolean
-  thread?: string
 }
 
 export interface ImSessionRecordLike {
   sessionId: string
   key: string
   owner: string
-  bindings: readonly ImBindingLike[]
+  chat?: string
   parent?: string
   output?: string
 }
@@ -70,11 +64,6 @@ export interface BotLike {
 
 export interface ImServiceLike {
   bot(chat: string): BotLike
-}
-
-export function homeBinding(session: { bindings: readonly ImBindingLike[] }): ImBindingLike | undefined {
-  const writable = session.bindings.filter(binding => binding.writable)
-  return writable.find(binding => binding.home === true) ?? writable[0]
 }
 
 export function platformId(key: string): string {

@@ -10,7 +10,7 @@
  */
 
 import {
-  homeBinding, pageUrl,
+  pageUrl,
   type BotLike, type ChatRefLike, type EphemeralMarker, type ImActivityChange, type ImActivityLike,
   type ImMessageLike, type ImSendResultLike, type ImServiceLike, type Logger,
 } from './types.ts'
@@ -28,16 +28,14 @@ export interface LinkOptions {
 interface Trigger {
   message?: ImMessageLike
   chat: string
-  thread?: string
 }
 
 function triggerOf(activity: Pick<ImActivityLike, 'session' | 'trigger'>): Trigger | undefined {
-  const home = homeBinding(activity.session)
-  if (home === undefined) return undefined
-  const where: Trigger = { chat: home.chat, ...home.thread === undefined ? {} : { thread: home.thread } }
-  if (activity.trigger !== undefined) return { ...where, message: activity.trigger }
+  const chat = activity.session.chat
+  if (chat === undefined) return undefined
+  if (activity.trigger !== undefined) return { chat, message: activity.trigger }
   if (activity.session.parent === undefined) return undefined
-  return where
+  return { chat }
 }
 
 function failureOf(result: ImSendResultLike): string {
@@ -142,7 +140,6 @@ export class TriggerLinks {
       const receipt = await this.im.send(link.chat, linkContent(url), {
         session: link.sessionId,
         ...trigger.message === undefined ? {} : { quote: trigger.message.key },
-        ...trigger.thread === undefined ? {} : { thread: trigger.thread },
         operationId,
         signal: this.controller.signal,
       })

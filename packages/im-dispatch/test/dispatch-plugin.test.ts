@@ -159,4 +159,29 @@ test('the strategy mounts once its services exist, and routes the im/message wat
   const resetPrompts = await service.setPrompts({ reset: true })
   assert.equal(resetPrompts.saved, null)
   assert.match(text({ agent: { session: { id: routerId } } }), /前台 Router 会话/)
+
+  // `im/resolve-chat` waterfall registered on ctx enforces router write/output restrictions.
+  const routerRecord = im.sessions.get(routerId)!
+  await assert.rejects(
+    () => ctx.waterfall('im/resolve-chat' as never, {
+      session: routerRecord,
+      kind: 'output',
+      purpose: 'output',
+    } as never, () => Promise.resolve(message.chat) as never),
+    /Router sessions do not use automatic output/,
+  )
+  await assert.rejects(
+    () => ctx.waterfall('im/resolve-chat' as never, {
+      session: routerRecord,
+      kind: 'write',
+      purpose: 'im_send',
+    } as never, () => Promise.resolve(message.chat) as never),
+    /router_reply/,
+  )
+  const allowedRouterReply = await ctx.waterfall('im/resolve-chat' as never, {
+    session: routerRecord,
+    kind: 'write',
+    purpose: 'router_reply',
+  } as never, () => Promise.resolve(message.chat) as never)
+  assert.deepEqual(allowedRouterReply, message.chat)
 })

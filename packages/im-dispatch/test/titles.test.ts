@@ -134,6 +134,13 @@ test('formatRouterSessionTitle and formatTaskSessionTitle format group, DM, topi
     ),
     '[话题路由] 研发大群 · #om_123456…1234',
   )
+  assert.equal(
+    formatRouterSessionTitle(
+      `${DISPATCHER_CHAT_PREFIX}${longGroupKey}#om_1234567890abcdef1234`,
+      key => (key === longGroupKey ? { name: '研发大群', type: 'group' } : { type: 'thread' }),
+    ),
+    '[话题路由] 研发大群 · #om_123456…1234',
+  )
 
   const task: ImTaskLike = {
     id: 5,
@@ -285,31 +292,31 @@ test('SessionTitleSynchronizer.backfill titles persisted cold sessions without o
     key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_cold`,
     owner: 'dispatch',
     composition: COMPOSITION,
-    bindings: [{ chat: `${BOT}|oc_cold`, writable: false, home: true }],
+    chat: `${BOT}|oc_cold`,
   })
   const unusedRouter = await im.sessions.ensure({
     key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_unused`,
     owner: 'dispatch',
     composition: COMPOSITION,
-    bindings: [{ chat: `${BOT}|oc_unused`, writable: false, home: true }],
+    chat: `${BOT}|oc_unused`,
   })
   const customRouter = await im.sessions.ensure({
     key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_custom`,
     owner: 'dispatch',
     composition: COMPOSITION,
-    bindings: [{ chat: `${BOT}|oc_custom`, writable: false, home: true }],
+    chat: `${BOT}|oc_custom`,
   })
   const alreadyTitledRouter = await im.sessions.ensure({
     key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_done`,
     owner: 'dispatch',
     composition: COMPOSITION,
-    bindings: [{ chat: `${BOT}|oc_done`, writable: false, home: true }],
+    chat: `${BOT}|oc_done`,
   })
   const task1 = await tasks.start({
     owner: router1.sessionId,
     title: '历史任务回填',
     brief: 'brief',
-    placement: { bindings: [{ chat: `${BOT}|oc_cold`, writable: true, home: true }] },
+    placement: { chat: `${BOT}|oc_cold` },
   })
 
   // Persisted on disk (not live in infra.store):
@@ -364,13 +371,13 @@ test('backfill is idempotent after the accepted title was truncated to the servi
     key: `${DISPATCHER_CHAT_PREFIX}${BOT}|oc_long`,
     owner: 'dispatch',
     composition: COMPOSITION,
-    bindings: [{ chat: `${BOT}|oc_long`, writable: false, home: true }],
+    chat: `${BOT}|oc_long`,
   })
   const task = await tasks.start({
     owner: router.sessionId,
     title: '超长任务标题需要被截断以保证会话标题保持简洁可读',
     brief: 'brief',
-    placement: { bindings: [{ chat: `${BOT}|oc_long`, writable: true, home: true }] },
+    placement: { chat: `${BOT}|oc_long` },
   })
   infra.persisted.set(router.sessionId, [])
   infra.persisted.set(task.session, [])

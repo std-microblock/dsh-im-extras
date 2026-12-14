@@ -45,7 +45,10 @@ export function Sessions(): ReactNode {
         session.key,
         session.sessionId,
         session.owner,
-        ...session.bindings.map(b => `${b.chat} ${chatNames.get(b.chat) ?? ''} ${b.thread ?? ''}`),
+        session.chat ?? '',
+        session.chat === undefined ? '' : (chatNames.get(session.chat) ?? ''),
+        session.parentChat ?? '',
+        session.parentChat === undefined ? '' : (chatNames.get(session.parentChat) ?? ''),
       ].join(' ').toLowerCase()
       return hay.includes(q)
     })
@@ -131,19 +134,23 @@ export function Sessions(): ReactNode {
                     <span>{`${ago(session.lastActiveAt, state.now)} · 第 ${String(session.generation)} 代`}</span>
                   </div>
 
-                  {session.bindings.length > 0 ? (
+                  {session.chat !== undefined ? (
                     <div className="im-chips">
-                      {session.bindings.map(binding => (
-                        <span
-                          className="im-chip"
-                          key={`${binding.chat}/${binding.thread ?? ''}`}
-                          title={`${binding.chat}${binding.thread ? `#${binding.thread}` : ''}`}
-                        >
-                          <span>{shortChat(binding.chat, chatNames.get(binding.chat))}</span>
-                          {binding.thread === undefined ? null : <span className="im-muted">{`#${shortId(binding.thread, 6, 4)}`}</span>}
-                          <span className="im-muted">{`· ${binding.writable ? copy.writable : copy.readOnly}${binding.home ? ` · ${copy.home}` : ''}`}</span>
-                        </span>
-                      ))}
+                      <span
+                        className="im-chip"
+                        title={session.parentChat === undefined ? session.chat : `${session.chat} ← ${session.parentChat}`}
+                      >
+                        {session.parentChat !== undefined ? (
+                          <>
+                            <span>{shortChat(session.parentChat, chatNames.get(session.parentChat))}</span>
+                            <span className="im-muted">
+                              {`· ${copy.threadChat} ${shortId(session.chat.includes('|') ? session.chat.slice(session.chat.indexOf('|') + 1) : session.chat, 8, 4)}`}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{shortChat(session.chat, chatNames.get(session.chat))}</span>
+                        )}
+                      </span>
                     </div>
                   ) : null}
                 </div>
@@ -161,6 +168,20 @@ export function Sessions(): ReactNode {
                         onClick={() => { run({ action: 'session-unlock', sessionId: session.sessionId }) }}
                       >
                         {copy.unlock}
+                      </Button>
+                    ) : null}
+                    {session.role === 'router' ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => {
+                          if (window.confirm(`确定重置群路由会话「${session.title ?? session.key}」吗？这将清空该群路由的上下文并开启新一代会话。`)) {
+                            run({ action: 'session-reset', sessionId: session.sessionId })
+                          }
+                        }}
+                      >
+                        {copy.reset}
                       </Button>
                     ) : null}
                     <Button

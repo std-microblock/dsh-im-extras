@@ -37,10 +37,10 @@ import { SessionTitleSynchronizer } from './titles.ts'
 import type { SlashSkillView } from './skills.ts'
 import { applyTools } from './tools.ts'
 import type {
-  AgentLike, DispatchIm, ImButtonEventLike, ImHostedRecord, ImMessageEventLike, ImOutcomeLike, ImReactionEventLike,
-  ImStoredMessage, ImTaskLike, ImTasksLike, LiveSessionLike, LlmServiceLike, PreStepDecisionLike, PreStepMessageLike,
-  SessionAuthLike, SessionQueryLike, SessionStoreLike, SessionTitleServiceLike, SkillRegistryLike,
-  StorageDomainLike, SystemPromptLike, ToolsLike,
+  AgentLike, DispatchIm, ImButtonEventLike, ImChatLike, ImHostedRecord, ImMessageEventLike, ImOutcomeLike,
+  ImReactionEventLike, ImResolveChatRequestLike, ImStoredMessage, ImTaskLike, ImTasksLike, LiveSessionLike,
+  LlmServiceLike, PreStepDecisionLike, PreStepMessageLike, SessionAuthLike, SessionEventLike, SessionQueryLike,
+  SessionStoreLike, SessionTitleServiceLike, SkillRegistryLike, StorageDomainLike, SystemPromptLike, ToolsLike,
 } from './types.ts'
 
 export * from './api.ts'
@@ -49,7 +49,8 @@ export * from './chronicle/index.ts'
 export { DispatchHost, messageView } from './host.ts'
 export type { DeliveryCause, DispatchHostHooks, DispatchHostOptions } from './host.ts'
 export { ImError, isImError, messageKey, operationId, splitKey } from './im.ts'
-export { DEFAULT_DISPATCHER_PROMPT, workerPrompt } from './prompt.ts'
+export { DEFAULT_DISPATCHER_PROMPT, workerPrompt, workerThreadParentGuidance } from './prompt.ts'
+export type { WorkerPromptContext } from './prompt.ts'
 export { RULE_FIELDS, RuleEngine, messageType, ruleInput } from './rules.ts'
 export type { RuleInput, RuleOutcome } from './rules.ts'
 export { compileParameters, defineTool, validate } from './schema.ts'
@@ -214,13 +215,16 @@ export class ImDispatchService extends Service {
       event as unknown as ImMessageEventLike,
       next as unknown as () => Promise<ImOutcomeLike>,
     ) as never)
+    ctx.on('im/resolve-chat', (request, next) => host.resolveChat(
+      request as unknown as ImResolveChatRequestLike,
+      next as unknown as () => Promise<ImChatLike>,
+    ) as never)
     ctx.on('im/reaction', (event) => {
       void host.onReaction(event as unknown as ImReactionEventLike).catch((error: unknown) => {
         logger.warn('im-dispatch: reaction handling failed: %s', String(error))
       })
     })
     ctx.on('im/stored', (message) => {
-      host.onStored(message as unknown as ImStoredMessage)
       this.chronicle.onStored(message as unknown as ImStoredMessage)
     })
     ctx.on('im/button', (event) => { void this.onButton(event as unknown as ImButtonEventLike) })
@@ -238,6 +242,12 @@ export class ImDispatchService extends Service {
       },
       next as unknown as () => Promise<PreStepDecisionLike>,
     ) as never)
+    ctx.on('agent/turn-stopping', (payload) => {
+      host.onTurnStopping(payload as unknown as { agent: AgentLike; turn: number; signal?: AbortSignal })
+    })
+    ctx.on('session/event', (session, event) => {
+      host.onSessionEvent(session as unknown as LiveSessionLike, event as unknown as SessionEventLike)
+    })
     applyTools(ctx.tools as unknown as ToolsLike, host, this.config)
     ;(ctx.systemPrompt as unknown as SystemPromptLike).section({
       name: 'tool:im-dispatch',

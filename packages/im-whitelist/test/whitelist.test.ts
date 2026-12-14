@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
-import type { ImApi, ImButtonEvent, ImChatKey, ImMessage, ImMessageEvent, ImMessageKey, ImOutgoing, ImSessionRecord } from '@deepseek-ai/dsh-im'
+import { h, type Element } from '@deepseek-ai/cordis-plugin-im-core'
+import {
+  ImError,
+  type ImApi, type ImButtonEvent, type ImChat, type ImChatKey, type ImMessage, type ImMessageEvent,
+  type ImMessageKey, type ImPublishContext, type ImResolveChatRequest, type ImSessionRecord,
+} from '@deepseek-ai/dsh-im'
 import {
   APPLY_BUTTON_PREFIX,
   APPROVE_BUTTON_PREFIX,
@@ -22,6 +26,10 @@ const TEST_GROUP_ID = 'oc_test_group'
 const TEST_GROUP_KEY = `${BOT_ID}|${TEST_GROUP_ID}`
 const NEW_GROUP_ID = 'oc_new_group'
 const NEW_GROUP_KEY = `${BOT_ID}|${NEW_GROUP_ID}`
+const NEW_GROUP_THREAD_ID = 'omt_thread_new_1'
+const NEW_GROUP_THREAD_KEY = `${BOT_ID}|${NEW_GROUP_THREAD_ID}`
+const TEST_GROUP_THREAD_ID = 'omt_thread_test_1'
+const TEST_GROUP_THREAD_KEY = `${BOT_ID}|${TEST_GROUP_THREAD_ID}`
 const DM_CHAT_ID = 'oc_dm_alice'
 const DM_CHAT_KEY = `${BOT_ID}|${DM_CHAT_ID}`
 
@@ -109,15 +117,18 @@ interface HarnessEnv {
   emitButton: (opts: {
     id: string
     chatId: string
-    chatType?: 'group' | 'direct' | 'topic'
+    chatType?: 'group' | 'direct' | 'topic' | 'thread'
     messageId?: string
     userId: string
     userName?: string
   }) => Promise<{ toast?: { type: string; content: string } } | undefined>
   makeMessageEvent: (opts: {
     chatId: string
-    chatType?: 'group' | 'direct' | 'topic'
+    chatType?: 'group' | 'direct' | 'topic' | 'thread'
     chatName?: string
+    parentChatId?: string
+    parentChatType?: 'group' | 'topic'
+    parentChatName?: string
     senderId: string
     senderName?: string
     addressed?: boolean
@@ -126,6 +137,7 @@ interface HarnessEnv {
     quoteKey?: string
   }) => { event: ImMessageEvent; replies: Array<{ messageId: string; content: unknown }> }
   recreateHost: (overrides?: Partial<Config>) => Promise<ImWhitelistHost>
+  admittedChats: Map<string, ImChat>
 }
 
 async function setupHarness(configOverrides: Partial<Config> = {}): Promise<HarnessEnv> {
@@ -143,7 +155,7 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
       key: `dispatch:chat:${TEST_GROUP_KEY}`,
       owner: 'dispatch',
       composition: { agentPreset: 'im-dispatch', cwd: '/work', provider: 'p', model: 'm' },
-      bindings: [{ chat: TEST_GROUP_KEY as ImChatKey, writable: false, home: true }],
+      chat: TEST_GROUP_KEY as ImChatKey,
       generation: 1,
       createdAt: clock.now - 10_000,
       lastActiveAt: clock.now - 1000,
@@ -155,18 +167,44 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
       parent: 'im-router-new' as ImSessionRecord['sessionId'],
       output: 'summary',
       composition: { agentPreset: 'im-dispatch-worker', cwd: '/work', provider: 'p', model: 'm' },
-      bindings: [{ chat: NEW_GROUP_KEY as ImChatKey, writable: true, home: true }],
+      chat: NEW_GROUP_KEY as ImChatKey,
       generation: 1,
       createdAt: clock.now - 5000,
       lastActiveAt: clock.now - 500,
     },
+    {
+      sessionId: 'im-worker-new-thread' as ImSessionRecord['sessionId'],
+      key: `thread:${NEW_GROUP_THREAD_KEY}`,
+      owner: 'dispatch',
+      composition: { agentPreset: 'im-dispatch-worker', cwd: '/work', provider: 'p', model: 'm' },
+      chat: NEW_GROUP_THREAD_KEY as ImChatKey,
+      generation: 1,
+      createdAt: clock.now - 4000,
+      lastActiveAt: clock.now - 400,
+    },
   ]
 
-  const admittedChats = new Map<string, { key: ImChatKey; bot: string; ref: { id: string; type: 'group' | 'direct' | 'topic'; name?: string }; source: string }>([
-    [APPROVAL_CHAT_KEY, { key: APPROVAL_CHAT_KEY as ImChatKey, bot: BOT_ID, ref: { id: APPROVAL_CHAT_ID, type: 'group', name: '审批群' }, source: 'team' }],
-    [TEST_GROUP_KEY, { key: TEST_GROUP_KEY as ImChatKey, bot: BOT_ID, ref: { id: TEST_GROUP_ID, type: 'group', name: 'test group' }, source: 'team' }],
-    [NEW_GROUP_KEY, { key: NEW_GROUP_KEY as ImChatKey, bot: BOT_ID, ref: { id: NEW_GROUP_ID, type: 'group', name: '新业务研发群' }, source: 'team' }],
-    [DM_CHAT_KEY, { key: DM_CHAT_KEY as ImChatKey, bot: BOT_ID, ref: { id: DM_CHAT_ID, type: 'direct' }, source: 'team' }],
+  const admittedChats = new Map<string, ImChat>([
+    [APPROVAL_CHAT_KEY, { key: APPROVAL_CHAT_KEY as ImChatKey, bot: BOT_ID, ref: { id: APPROVAL_CHAT_ID, type: 'group', name: '审批群' }, source: 'team' as ImChat['source'] }],
+    [TEST_GROUP_KEY, { key: TEST_GROUP_KEY as ImChatKey, bot: BOT_ID, ref: { id: TEST_GROUP_ID, type: 'group', name: 'test group' }, source: 'team' as ImChat['source'] }],
+    [TEST_GROUP_THREAD_KEY, {
+      key: TEST_GROUP_THREAD_KEY as ImChatKey,
+      bot: BOT_ID,
+      ref: { id: TEST_GROUP_THREAD_ID, type: 'thread', parent: { id: TEST_GROUP_ID, type: 'group', name: 'test group' }, rootMessageId: 'om_root_test' },
+      parent: TEST_GROUP_KEY as ImChatKey,
+      rootMessage: `${BOT_ID}|om_root_test` as ImMessageKey,
+      source: 'team' as ImChat['source'],
+    }],
+    [NEW_GROUP_KEY, { key: NEW_GROUP_KEY as ImChatKey, bot: BOT_ID, ref: { id: NEW_GROUP_ID, type: 'group', name: '新业务研发群' }, source: 'team' as ImChat['source'] }],
+    [NEW_GROUP_THREAD_KEY, {
+      key: NEW_GROUP_THREAD_KEY as ImChatKey,
+      bot: BOT_ID,
+      ref: { id: NEW_GROUP_THREAD_ID, type: 'thread', parent: { id: NEW_GROUP_ID, type: 'group', name: '新业务研发群' }, rootMessageId: 'om_root_new' },
+      parent: NEW_GROUP_KEY as ImChatKey,
+      rootMessage: `${BOT_ID}|om_root_new` as ImMessageKey,
+      source: 'team' as ImChat['source'],
+    }],
+    [DM_CHAT_KEY, { key: DM_CHAT_KEY as ImChatKey, bot: BOT_ID, ref: { id: DM_CHAT_ID, type: 'direct' }, source: 'team' as ImChat['source'] }],
   ])
 
   const mockBot = {
@@ -208,7 +246,7 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
   const imMock = {
     sessions: {
       list: () => sessionsList,
-      forChat: (chat: ImChatKey) => sessionsList.filter(s => s.bindings.some(b => b.chat === chat)),
+      forChat: (chat: ImChatKey) => sessionsList.filter(s => s.chat === chat),
       stop: async (sid: string) => {
         stoppedSessions.push(sid)
         return true
@@ -308,6 +346,7 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
     edited,
     stoppedSessions,
     clock,
+    admittedChats,
     async emitButton(opts) {
       let answer: { toast?: { type: string; content: string } } | undefined
       const event: ImButtonEvent = {
@@ -315,7 +354,7 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
         chat: {
           key: `${BOT_ID}|${opts.chatId}` as ImChatKey,
           bot: BOT_ID,
-          ref: { id: opts.chatId, type: opts.chatType ?? 'group' },
+          ref: { id: opts.chatId, type: (opts.chatType ?? 'group') as 'group' },
           source: 'team' as never,
         },
         user: { id: opts.userId, ...(opts.userName ? { name: opts.userName } : {}) },
@@ -340,15 +379,33 @@ async function setupHarness(configOverrides: Partial<Config> = {}): Promise<Harn
       const replies: Array<{ messageId: string; content: unknown }> = []
       const chatKey = `${BOT_ID}|${opts.chatId}` as ImChatKey
       const msgId = opts.msgId ?? `om_in_${String(++msgSeq)}`
+      const parentKey = opts.parentChatId ? `${BOT_ID}|${opts.parentChatId}` as ImChatKey : undefined
+      const chat: ImChat = {
+        key: chatKey,
+        bot: BOT_ID,
+        ref: opts.chatType === 'thread' && opts.parentChatId
+          ? {
+              id: opts.chatId,
+              type: 'thread',
+              parent: {
+                id: opts.parentChatId,
+                type: opts.parentChatType ?? 'group',
+                ...(opts.parentChatName ? { name: opts.parentChatName } : {}),
+              },
+              rootMessageId: 'om_root',
+            }
+          : {
+              id: opts.chatId,
+              type: (opts.chatType ?? 'group') as 'group' | 'direct' | 'topic',
+              ...(opts.chatName ? { name: opts.chatName } : {}),
+            },
+        ...(parentKey ? { parent: parentKey, rootMessage: `${BOT_ID}|om_root` as ImMessageKey } : {}),
+        source: 'team' as ImChat['source'],
+      }
       const msg: ImMessage = {
         key: `${BOT_ID}|${msgId}` as ImMessageKey,
         seq: msgSeq,
-        chat: {
-          key: chatKey,
-          bot: BOT_ID,
-          ref: { id: opts.chatId, type: opts.chatType ?? 'group', ...(opts.chatName ? { name: opts.chatName } : {}) },
-          source: 'team' as never,
-        },
+        chat,
         sender: { id: opts.senderId, ...(opts.senderName ? { name: opts.senderName } : {}), self: false },
         content: { type: 'message', attrs: {}, children: [] } as Element<'message'>,
         text: opts.text ?? 'hello',
@@ -572,17 +629,28 @@ test('non-whitelisted group: ambient ignored silently, @bot sends request card, 
   })
   assert.equal(revokeToast?.toast?.type, 'warning')
   assert.equal(env.host.isWhitelisted(NEW_GROUP_KEY), false)
+  // Revoking parent group stops BOTH direct group sessions AND child thread sessions!
   assert.ok(env.stoppedSessions.includes('im-worker-new'))
+  assert.ok(env.stoppedSessions.includes('im-worker-new-thread'))
 
-  // Outbound session send to revoked chat is dropped by im/before-send.
-  const draft: ImOutgoing = {
+  // Outbound session send to revoked chat is dropped by im/publish without calling next().
+  const revokedChat = env.admittedChats.get(NEW_GROUP_KEY)!
+  let publishNextCalled = false
+  const pubCtx: ImPublishContext = {
     chat: NEW_GROUP_KEY as ImChatKey,
+    chatInfo: revokedChat,
     options: { session: 'im-worker-new' as never },
-    original: 'hi',
-    content: 'hi',
+    content: h('message', h('p', 'hi')),
+    directives: {},
+    final: true,
   }
-  await env.ctx.waterfall('im/before-send', draft, async () => {})
-  assert.ok(draft.drop)
+  const pubResult = await env.ctx.waterfall('im/publish', pubCtx, async () => {
+    publishNextCalled = true
+    return { status: 'confirmed' as const }
+  })
+  assert.equal(publishNextCalled, false)
+  assert.equal(pubResult.status, 'failed')
+  assert.equal('dropped' in pubResult && pubResult.dropped, true)
 
   // Audit log captured request, admin_add, approve, revoke with full actor details.
   const actions = env.host.listAudit().map(a => a.action)
@@ -776,7 +844,7 @@ test('activity tracking counts turns/errors and duplicate raw+im button clicks d
       sessionId: 'im-router-test',
       key: `dispatch:chat:${TEST_GROUP_KEY}`,
       owner: 'dispatch',
-      bindings: [{ chat: TEST_GROUP_KEY as ImChatKey, writable: false, home: true }],
+      chat: TEST_GROUP_KEY as ImChatKey,
       generation: 1,
       createdAt: env.clock.now,
       lastActiveAt: env.clock.now,
@@ -792,7 +860,7 @@ test('activity tracking counts turns/errors and duplicate raw+im button clicks d
       sessionId: 'im-router-test',
       key: `dispatch:chat:${TEST_GROUP_KEY}`,
       owner: 'dispatch',
-      bindings: [{ chat: TEST_GROUP_KEY as ImChatKey, writable: false, home: true }],
+      chat: TEST_GROUP_KEY as ImChatKey,
       generation: 1,
       createdAt: env.clock.now,
       lastActiveAt: env.clock.now,
@@ -876,13 +944,20 @@ test('legacy toc-whitelist:* button IDs and custom noticeDescription / imPages b
   assert.equal(approveRes?.toast?.type, 'success')
   assert.equal(env.host.isWhitelisted(NEW_GROUP_KEY), true)
 
-  // Panel chat sessions inherits baseUrl from ctx.imPages.
+  // Panel chat sessions inherits baseUrl from ctx.imPages and includes both direct and child-thread sessions.
   const sessions = await handlePanelRead(
     env.host,
     'sessions',
     new URLSearchParams({ chat: NEW_GROUP_KEY }),
   ) as PanelChatSessionsResponse
-  assert.equal(sessions.sessions[0]?.pageUrl, 'https://pages.example.com/sessions/im-worker-new')
+  assert.equal(
+    sessions.sessions.find(s => s.sessionId === 'im-worker-new')?.pageUrl,
+    'https://pages.example.com/sessions/im-worker-new',
+  )
+  assert.equal(
+    sessions.sessions.find(s => s.sessionId === 'im-worker-new-thread')?.pageUrl,
+    'https://pages.example.com/sessions/im-worker-new-thread',
+  )
 
   const revokeRes = await env.emitButton({
     id: 'toc-whitelist:revoke:1',
@@ -892,6 +967,217 @@ test('legacy toc-whitelist:* button IDs and custom noticeDescription / imPages b
   })
   assert.equal(revokeRes?.toast?.type, 'warning')
   assert.equal(env.host.isWhitelisted(NEW_GROUP_KEY), false)
+
+  await env.host.dispose()
+})
+
+test('Thread Chat parent-chat tracing: whitelisted parent covers child threads, un-whitelisted thread normalizes approval to parent group', async () => {
+  const env = await setupHarness({ admins: ['ou_admin_1'] })
+
+  const testThread = env.admittedChats.get(TEST_GROUP_THREAD_KEY)!
+  const newThread = env.admittedChats.get(NEW_GROUP_THREAD_KEY)!
+
+  // 1. Whitelisted parent group automatically covers its child Thread Chat.
+  assert.equal(env.host.isChatAllowed(testThread), true)
+  assert.equal(env.host.isChatAllowed(TEST_GROUP_THREAD_KEY as ImChatKey), true)
+  assert.equal(env.host.isChatAllowed(newThread), false)
+  assert.equal(env.host.isChatAllowed(NEW_GROUP_THREAD_KEY as ImChatKey), false)
+
+  let passedWhitelistedThread = false
+  const allowedThreadEv = env.makeMessageEvent({
+    chatId: TEST_GROUP_THREAD_ID,
+    chatType: 'thread',
+    parentChatId: TEST_GROUP_ID,
+    parentChatType: 'group',
+    parentChatName: 'test group',
+    senderId: 'ou_alice',
+    addressed: true,
+  })
+  await env.host.handleMessage(allowedThreadEv.event, async () => {
+    passedWhitelistedThread = true
+    return { kind: 'handled', by: 'dispatch' }
+  })
+  assert.equal(passedWhitelistedThread, true)
+
+  // 2. Un-whitelisted Thread Chat blocks inbound and sends notice card whose Apply button targets the PARENT group!
+  let passedBlockedThread = false
+  const blockedThreadEv = env.makeMessageEvent({
+    chatId: NEW_GROUP_THREAD_ID,
+    chatType: 'thread',
+    parentChatId: NEW_GROUP_ID,
+    parentChatType: 'group',
+    parentChatName: '新业务研发群',
+    senderId: 'ou_alice',
+    senderName: '张三',
+    addressed: true,
+  })
+  await env.host.handleMessage(blockedThreadEv.event, async () => {
+    passedBlockedThread = true
+    return { kind: 'handled', by: 'dispatch' }
+  })
+  assert.equal(passedBlockedThread, false)
+  assert.equal(blockedThreadEv.replies.length, 1)
+  const cardInfo = inspectElement(blockedThreadEv.replies[0]!.content)
+  assert.match(cardInfo.text, /新业务研发群/)
+  assert.equal(cardInfo.buttons[0]?.id, `${APPLY_BUTTON_PREFIX}${NEW_GROUP_KEY}`, 'apply button must target enclosing parent group')
+
+  // 3. Clicking Apply from inside the Thread Chat submits an approval request for the parent group!
+  const applyToast = await env.emitButton({
+    id: `${APPLY_BUTTON_PREFIX}${NEW_GROUP_KEY}`,
+    chatId: NEW_GROUP_THREAD_ID,
+    chatType: 'thread',
+    messageId: blockedThreadEv.replies[0]!.messageId,
+    userId: 'ou_alice',
+    userName: '张三',
+  })
+  assert.equal(applyToast?.toast?.type, 'success')
+  const req = env.host.listRequests()[0]!
+  assert.equal(req.chatKey, NEW_GROUP_KEY)
+  assert.equal(req.chatId, NEW_GROUP_ID)
+  assert.equal(req.chatType, 'group')
+
+  // 4. Approving that request whitelists the parent group and immediately allows the child Thread Chat!
+  const approveToast = await env.emitButton({
+    id: `${APPROVE_BUTTON_PREFIX}${String(req.id)}`,
+    chatId: APPROVAL_CHAT_ID,
+    userId: 'ou_admin_1',
+    userName: '王管理员',
+  })
+  assert.equal(approveToast?.toast?.type, 'success')
+  assert.equal(env.host.isWhitelisted(NEW_GROUP_KEY), true)
+  assert.equal(env.host.isChatAllowed(newThread), true)
+  assert.equal(env.host.isChatAllowed(NEW_GROUP_THREAD_KEY as ImChatKey), true)
+
+  await env.host.dispose()
+})
+
+test('im/resolve-chat denies non-whitelisted write/output while allowing read & whitelisted threads', async () => {
+  const env = await setupHarness()
+
+  const newGroup = env.admittedChats.get(NEW_GROUP_KEY)!
+  const newThread = env.admittedChats.get(NEW_GROUP_THREAD_KEY)!
+  const testThread = env.admittedChats.get(TEST_GROUP_THREAD_KEY)!
+
+  const session: ImSessionRecord = {
+    sessionId: 'im-worker-new' as ImSessionRecord['sessionId'],
+    key: 'task:42',
+    owner: 'dispatch',
+    composition: { agentPreset: 'im-dispatch-worker', cwd: '/work', provider: 'p', model: 'm' },
+    chat: NEW_GROUP_KEY as ImChatKey,
+    generation: 1,
+    createdAt: env.clock.now,
+    lastActiveAt: env.clock.now,
+  }
+
+  const runResolve = (kind: ImResolveChatRequest['kind'], target: ImChat) =>
+    env.ctx.waterfall('im/resolve-chat', { session, kind, purpose: kind === 'read' ? 'im_read' : 'im_send' }, async () => target)
+
+  // Non-whitelisted group and its child thread reject write & output with ImError('access').
+  await assert.rejects(
+    runResolve('write', newGroup),
+    (err: unknown) => err instanceof ImError && err.code === 'access' && /白名单/.test(err.message),
+  )
+  await assert.rejects(
+    runResolve('output', newThread),
+    (err: unknown) => err instanceof ImError && err.code === 'access' && /白名单/.test(err.message),
+  )
+
+  // Read access is NOT blocked by blockSessionSend.
+  const readAllowed = await runResolve('read', newGroup)
+  assert.equal(readAllowed.key, NEW_GROUP_KEY)
+
+  // Whitelisted parent group's child thread is allowed for write & output.
+  const threadWrite = await runResolve('write', testThread)
+  assert.equal(threadWrite.key, TEST_GROUP_THREAD_KEY)
+  const threadOutput = await runResolve('output', testThread)
+  assert.equal(threadOutput.key, TEST_GROUP_THREAD_KEY)
+
+  await env.host.dispose()
+})
+
+test('im/publish blocks BOTH single sends AND streaming update/close frames for non-whitelisted chats and threads', async () => {
+  const env = await setupHarness()
+
+  const newGroup = env.admittedChats.get(NEW_GROUP_KEY)!
+  const newThread = env.admittedChats.get(NEW_GROUP_THREAD_KEY)!
+  const testThread = env.admittedChats.get(TEST_GROUP_THREAD_KEY)!
+
+  const makeStreamMeta = (final: boolean, frame: number) => ({
+    id: 'stream-1',
+    strategy: 'patch' as const,
+    final,
+    frame,
+    unclosedFences: new Set<Element>(),
+    refresh() {},
+    onAbort: () => () => {},
+  })
+
+  // 1. Single send from a session to non-whitelisted chat -> dropped, next() NOT called.
+  let called = 0
+  const singleBlocked = await env.ctx.waterfall('im/publish', {
+    chat: newGroup.key,
+    chatInfo: newGroup,
+    options: { session: 'im-worker-new' as never },
+    content: h('message', h('p', 'leak')),
+    directives: {},
+    final: true,
+  }, async () => { called += 1; return { status: 'confirmed' as const } })
+  assert.equal(called, 0)
+  assert.equal(singleBlocked.status, 'failed')
+  assert.equal('dropped' in singleBlocked && singleBlocked.dropped, true)
+
+  // 2. Streaming intermediate update (`final: false`) to non-whitelisted child thread -> dropped, next() NOT called!
+  const streamUpdateBlocked = await env.ctx.waterfall('im/publish', {
+    chat: newThread.key,
+    chatInfo: newThread,
+    options: { session: 'im-worker-new-thread' as never },
+    content: h('message', h('p', 'partial delta')),
+    directives: {},
+    final: false,
+    stream: makeStreamMeta(false, 1),
+  }, async () => { called += 1; return { status: 'queued' as const } })
+  assert.equal(called, 0)
+  assert.equal(streamUpdateBlocked.status, 'failed')
+  assert.equal('dropped' in streamUpdateBlocked && streamUpdateBlocked.dropped, true)
+
+  // 3. Streaming final close (`final: true`) to non-whitelisted child thread -> dropped, next() NOT called!
+  const streamCloseBlocked = await env.ctx.waterfall('im/publish', {
+    chat: newThread.key,
+    chatInfo: newThread,
+    options: { session: 'im-worker-new-thread' as never },
+    content: h('message', h('p', 'final answer')),
+    directives: {},
+    final: true,
+    stream: makeStreamMeta(true, 2),
+  }, async () => { called += 1; return { status: 'confirmed' as const } })
+  assert.equal(called, 0)
+  assert.equal(streamCloseBlocked.status, 'failed')
+  assert.equal('dropped' in streamCloseBlocked && streamCloseBlocked.dropped, true)
+
+  // 4. Session-less publication (e.g. whitelist notice card) to non-whitelisted chat -> ALLOWED!
+  const systemAllowed = await env.ctx.waterfall('im/publish', {
+    chat: newGroup.key,
+    chatInfo: newGroup,
+    options: {},
+    content: h('message', h('p', 'system card')),
+    directives: {},
+    final: true,
+  }, async () => { called += 1; return { status: 'confirmed' as const } })
+  assert.equal(called, 1)
+  assert.equal(systemAllowed.status, 'confirmed')
+
+  // 5. Session streaming update to child thread of WHITELISTED group -> ALLOWED!
+  const whitelistedThreadAllowed = await env.ctx.waterfall('im/publish', {
+    chat: testThread.key,
+    chatInfo: testThread,
+    options: { session: 'im-router-test' as never },
+    content: h('message', h('p', 'allowed delta')),
+    directives: {},
+    final: false,
+    stream: makeStreamMeta(false, 1),
+  }, async () => { called += 1; return { status: 'queued' as const } })
+  assert.equal(called, 2)
+  assert.equal(whitelistedThreadAllowed.status, 'queued')
 
   await env.host.dispose()
 })

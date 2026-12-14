@@ -1,7 +1,8 @@
 /**
- * The dispatch host: per-chat / per-topic read-only router sessions, 3-tier inbound routing (QuickJS RouteRules ->
- * Hybrid automatic thread follow-up -> Per-chat full-context delta router), dynamic thread-id learning, cross-chat
- * worker continuity, 5-step router guardrail, and prefix-cached Chronicle integration.
+ * The dispatch host: per-chat router sessions (including first-class thread chats), 3-tier inbound routing
+ * (QuickJS RouteRules -> opt-in Thread Chat follow-up -> per-chat full-context delta router), unified
+ * `im/resolve-chat` authorization policy, cross-chat worker continuity, 5-step router guardrail, and prefix-cached
+ * Chronicle integration.
  *
  * @module dsh-im-dispatch/host
  */
@@ -14,10 +15,10 @@ import {
   type ChronicleQueryResult, type ChronicleService, type ChronicleStatus,
 } from './chronicle/index.ts'
 import type {
-  AgentLike, ChatRefLike, ContentBlockLike, DispatchIm, ImBindingLike, ImChatLike, ImCompositionLike, ImHostedRecord,
-  ImMessageEventLike, ImOutcomeLike, ImReactionEventLike, ImSessionSpecLike, ImStoredMessage, ImTaskLike,
-  ImTaskStartLike, ImTasksLike, Logger, PreStepDecisionLike, PreStepMessageLike, SessionAclLike, SessionAuthLike,
-  SkillRegistryLike, StorageDomainLike,
+  AgentLike, ChatRefLike, ContentBlockLike, DispatchIm, ImChatAccessKindLike, ImChatLike, ImCompositionLike,
+  ImHostedRecord, ImMessageEventLike, ImOutcomeLike, ImReactionEventLike, ImResolveChatRequestLike, ImSessionSpecLike,
+  ImStoredMessage, ImTaskLike, ImTaskStartLike, ImTasksLike, LiveSessionLike, Logger, PreStepDecisionLike,
+  PreStepMessageLike, SessionAclLike, SessionAuthLike, SessionEventLike, SkillRegistryLike, StorageDomainLike,
 } from './types.ts'
 import {
   BY, DISPATCHER_CHAT_PREFIX, DISPATCHER_KEY, DISPATCHER_OWNER, DISPATCHER_TOPIC_PREFIX, isRouterKey, routerKeyOf,
@@ -29,7 +30,7 @@ import {
   dispatchDomain, dispatchStore, type DispatchChat, type DispatchStore, type PromptOverrides, type RouteRule,
 } from './domain.ts'
 import { ImError, messageKey, operationId, splitKey } from './im.ts'
-import { DEFAULT_DISPATCHER_PROMPT, workerPrompt } from './prompt.ts'
+import { DEFAULT_DISPATCHER_PROMPT, workerPrompt, type WorkerPromptContext } from './prompt.ts'
 import { RuleEngine, ruleInput, type RuleInput, type RuleOutcome } from './rules.ts'
 import { SkillCommandResolver, parseSlashInvocation, renderSkillContentBlock, type SlashSkillView } from './skills.ts'
 import { formatRouterSessionTitle, formatTaskSessionTitle, type ChatTitleInfo } from './titles.ts'
@@ -61,18 +62,46 @@ const CHAT_NAME_PROBE_TIMEOUT_MS = 3000
 const GUARDRAIL_SOURCE = 'im-dispatch'
 
 /**
- * The step-limit notice as a message the loop and every later listener can consume: an identity, and the source
+ * Guardrail notice as a message the loop and every later listener can consume: an identity, and the source
  * kind above.
  * @param text - the notice text.
- * @returns the user-role notice message to append to the step's decision.
+ * @param summary - short label for the notice source.
+ * @returns the user-role notice message to append to the step's decision or pass to `agent.steer()`.
  */
-function guardrailNotice(text: string): PreStepMessageLike {
+function guardrailNotice(text: string, summary = 'Router 步数上限提醒'): PreStepMessageLike {
   return {
     role: 'user',
     id: randomUUID(),
     content: [{ type: 'text', text }],
-    source: { kind: GUARDRAIL_SOURCE, form: 'notice', summary: 'Router 步数上限提醒' },
+    source: { kind: GUARDRAIL_SOURCE, form: 'notice', summary },
   }
+}
+
+/** Outward router tools registered outside `im-dispatch` (e.g. `dsh-im-stickers`) that satisfy a direct wake. */
+const EXTERNAL_OUTWARD_ROUTER_TOOLS: ReadonlySet<string> = new Set(['send_sticker'])
+
+/** Pattern matching a real `<im-chat ... trigger="direct"` wake header (never a guardrail notice). */
+const DIRECT_WAKE_HEADER = /<im-chat\b[^>]*\btrigger="direct"/
+
+function hasDirectWakeHeader(messages: readonly PreStepMessageLike[]): boolean {
+  for (const msg of messages) {
+    const srcKind = (msg.source as { kind?: unknown } | undefined)?.kind
+    if (srcKind === GUARDRAIL_SOURCE) continue
+    for (const block of msg.content) {
+      if (block.type === 'text' && typeof block.text === 'string' && DIRECT_WAKE_HEADER.test(block.text)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+interface RouterTurnState {
+  turn: number
+  direct: boolean
+  acted: boolean
+  nudged: boolean
+  pendingExternalCalls: Map<string, string>
 }
 const MAX_PENDING_REACTIONS = 100
 const MAX_USER_NAMES = 4000
@@ -139,14 +168,6 @@ function senderName(message: ImStoredMessage): string {
   return message.sender.name?.trim() || message.sender.id
 }
 
-function dropRecordKey<V>(map: Record<string, V> | undefined, key: string): Record<string, V> | undefined {
-  if (map === undefined || !(key in map)) return map
-  const next = { ...map }
-  delete next[key]
-  return Object.keys(next).length === 0 ? undefined : next
-}
-
-
 function isDirectType(type: string): boolean {
   return type === 'direct' || type === 'private'
 }
@@ -165,109 +186,15 @@ function qqRefIdxSenderBlock(id: string | undefined): string | undefined {
   return block.some(byte => byte !== 0) ? block.toString('hex') : undefined
 }
 
-/** Whether a message carries a thread or root reference matching `binding.thread`. */
-function matchesBindingThread(binding: ImBindingLike, message: ImStoredMessage): boolean {
-  if (binding.thread === undefined) return false
-  if (message.thread?.id === binding.thread) return true
-  if (message.thread?.root === binding.thread) return true
-  if (message.quote !== undefined && splitKey(message.quote.key).id === binding.thread) return true
-  return false
-}
-
-/**
- * Compute updated worker bindings so the chats (and desired threads) of `messages` are writable,
- * granting chat-wide read-only access alongside thread-confined writes on newly added non-topic group chats.
- */
-function computeWritableBindings(
-  bindings: readonly ImBindingLike[],
-  messages: readonly ImStoredMessage[],
-  resolveThread: (msg: ImStoredMessage) => string | undefined,
-  confines: (msg: ImStoredMessage) => boolean,
-): ImBindingLike[] | undefined {
-  let next = bindings.map(b => ({ ...b }))
-  let changed = false
-
-  for (const msg of messages) {
-    const chat = msg.chat.key
-    const desiredThread = resolveThread(msg)
-    const chatBindings = next.filter(b => b.chat === chat)
-
-    if (chatBindings.length === 0) {
-      // Brand new chat (e.g., cross-chat routing): allow reading the entire new group when thread-confining writes.
-      if (desiredThread !== undefined && msg.chat.ref.type !== 'topic') {
-        next.push({ chat, writable: false })
-        next.push({ chat, writable: true, thread: desiredThread })
-      } else {
-        next.push({ chat, writable: true, ...desiredThread === undefined ? {} : { thread: desiredThread } })
-      }
-      changed = true
-      continue
-    }
-
-    if (chatBindings.some(b => b.writable && b.thread === undefined)) {
-      continue
-    }
-
-    if (desiredThread === undefined) {
-      const roOpen = next.find(b => b.chat === chat && !b.writable && b.thread === undefined)
-      if (roOpen !== undefined) {
-        roOpen.writable = true
-      } else {
-        next.push({ chat, writable: true })
-      }
-      changed = true
-      continue
-    }
-
-    // Desired thread specified: check existing thread bindings first.
-    const exactMatch = next.find(b => b.chat === chat && b.thread === desiredThread)
-    if (exactMatch !== undefined) {
-      if (!exactMatch.writable) {
-        exactMatch.writable = true
-        changed = true
-      }
-      continue
-    }
-
-    // Did we already bind the root message ID (or quote target) for this thread?
-    const rootMatch = next.find(b => b.chat === chat && (
-      (msg.thread?.root !== undefined && b.thread === msg.thread.root)
-      || (msg.quote !== undefined && b.thread === splitKey(msg.quote.key).id)
-    ))
-    if (rootMatch !== undefined) {
-      if (!rootMatch.writable) {
-        rootMatch.writable = true
-        changed = true
-      }
-      next.push({ chat, writable: true, thread: desiredThread })
-      changed = true
-      continue
-    }
-
-    const roOpen = next.find(b => b.chat === chat && !b.writable && b.thread === undefined)
-    if (roOpen !== undefined && !confines(msg)) {
-      roOpen.writable = true
-      changed = true
-      continue
-    }
-
-    next.push({ chat, writable: true, thread: desiredThread })
-    changed = true
-  }
-
-  return changed ? next : undefined
-}
-
 export function messageView(message: ImStoredMessage): MessageView {
   return { seq: message.seq, from: senderName(message), time: message.time, text: message.text }
 }
 
-/** Session spec of one per-chat or per-topic router. */
+/** Session spec of one per-chat router. */
 function routerSpec(
   key: string,
   config: DispatchConfig,
   chatKey: string,
-  threadId?: string,
 ): ImSessionSpecLike {
   return {
     key,
@@ -279,12 +206,7 @@ function routerSpec(
       cwd: config.main.cwd,
       restrict: { allow: [...config.tools.main] },
     },
-    bindings: [{
-      chat: chatKey,
-      writable: false,
-      home: true,
-      ...threadId === undefined ? {} : { thread: threadId },
-    }],
+    chat: chatKey,
     output: 'none',
   }
 }
@@ -370,11 +292,12 @@ export class DispatchHost {
   private readonly opened: Promise<Opened>
   private readonly chats = new Map<string, DispatchChat>()
   private readonly routerKeys = new Set<string>()
+  private readonly extraChats = new Map<string, Set<string>>()
   private readonly failures = new Map<number, { count: number; last: string }>()
-  private readonly granting = new Map<string, Promise<unknown>>()
   private readonly deliveries = new Map<string, DeliveryCause>()
   private readonly refusalAt = new Map<string, number>()
   private readonly stepCounts = new Map<string, { turn: number; steps: number }>()
+  private readonly routerTurnState = new Map<string, RouterTurnState>()
   private readonly chatNameProbedAt = new Map<string, number>()
   private readonly ambientTimers = new Map<string, {
     timer: ReturnType<typeof setTimeout>
@@ -420,16 +343,8 @@ export class DispatchHost {
     this.opened.catch(() => {})
   }
 
-  /** Lookup the router serving one chat (and optional topic thread). */
-  routerFor(chatKey: string, threadId?: string): ImHostedRecord | undefined {
-    const chat = this.chats.get(chatKey)
-    if (chat !== undefined && chat.type === 'topic' && threadId !== undefined) {
-      return this.im.sessions.get(`${DISPATCHER_TOPIC_PREFIX}${chatKey}:${threadId}`)
-    }
-    if (threadId !== undefined) {
-      const topicMatch = this.im.sessions.get(`${DISPATCHER_TOPIC_PREFIX}${chatKey}:${threadId}`)
-      if (topicMatch !== undefined) return topicMatch
-    }
+  /** Lookup the router serving one chat. */
+  routerFor(chatKey: string): ImHostedRecord | undefined {
     return this.im.sessions.get(`${DISPATCHER_CHAT_PREFIX}${chatKey}`)
   }
 
@@ -474,12 +389,22 @@ export class DispatchHost {
   /** Known display metadata (name + platform chat type) for one admitted chat. */
   chatInfo(chatKey: string): ChatTitleInfo | undefined {
     const stored = this.chats.get(chatKey)
+    const live = this.im.chat?.(chatKey)
     const configured = this.config.chatNames[chatKey]?.trim() || this.config.chatNames[splitKey(chatKey).id]?.trim()
-    const name = configured || stored?.name
-    if (name === undefined && stored === undefined) return undefined
+    let name = configured || stored?.name || live?.ref.name?.trim() || undefined
+    if (name === undefined) {
+      const parentKey = this.parentChatKeyOf(chatKey)
+      if (parentKey !== undefined) {
+        const parentStored = this.chats.get(parentKey)
+        const parentConfigured = this.config.chatNames[parentKey]?.trim() || this.config.chatNames[splitKey(parentKey).id]?.trim()
+        name = parentConfigured || parentStored?.name || this.im.chat?.(parentKey)?.ref.name?.trim() || undefined
+      }
+    }
+    const type = stored?.type ?? live?.ref.type
+    if (name === undefined && type === undefined) return undefined
     return {
       ...name === undefined ? {} : { name },
-      ...stored === undefined ? {} : { type: stored.type },
+      ...type === undefined ? {} : { type },
     }
   }
 
@@ -496,23 +421,27 @@ export class DispatchHost {
     return undefined
   }
 
-  /** Collect every known router and task worker session id belonging to `chatKey`. */
+  /** Collect every known router and task worker session id belonging to `chatKey` (and its child thread chats). */
   sessionIdsForChat(chatKey: string): string[] {
     const ids = new Set<string>()
     for (const record of this.im.sessions.list?.() ?? this.routers()) {
       if (record.key === `${DISPATCHER_CHAT_PREFIX}${chatKey}`
+        || record.key.startsWith(`${DISPATCHER_CHAT_PREFIX}${chatKey}#`)
         || record.key.startsWith(`${DISPATCHER_TOPIC_PREFIX}${chatKey}:`)
         || record.key === DISPATCHER_KEY) {
         ids.add(record.sessionId)
       }
     }
     for (const task of this.tasks.list()) {
-      if (this.isDispatchTask(task) && task.chat === chatKey) ids.add(task.session)
+      if (!this.isDispatchTask(task)) continue
+      if (task.chat === chatKey || this.parentChatKeyOf(task.chat) === chatKey) {
+        ids.add(task.session)
+      }
     }
     return [...ids]
   }
 
-  /** Finish in-flight serialized writes, wait for grants, and close stores. */
+  /** Finish in-flight serialized writes and close stores. */
   async dispose(): Promise<void> {
     this.disposed = true
     for (const entry of this.ambientTimers.values()) clearTimeout(entry.timer)
@@ -522,14 +451,15 @@ export class DispatchHost {
     this.taskReactionTimers.clear()
     this.userNames.clear()
     await this.chain
-    await Promise.allSettled([...this.granting.values()])
     await this.chronicle?.dispose()
     this.chats.clear()
     this.routerKeys.clear()
+    this.extraChats.clear()
     this.failures.clear()
     this.deliveries.clear()
     this.refusalAt.clear()
     this.stepCounts.clear()
+    this.routerTurnState.clear()
     this.chatNameProbedAt.clear()
     this.routerWakeKind.clear()
     this.routerLastBatchLastMsg.clear()
@@ -539,35 +469,108 @@ export class DispatchHost {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // Lifecycle hooks: im/stored, im/session/reset, agent/pre-step
+  // Lifecycle hooks: im/resolve-chat, im/session/reset, agent/pre-step
 
   /**
-   * Learn platform thread ids dynamically: a platform that assigns its own thread id to a reply thread (distinct from
-   * the root message id the task was bound to) reports it on the first stored message of that thread, and every task
-   * bound to the root (or the quoted message) gains a binding to it.
+   * Unified `im/resolve-chat` waterfall policy for dispatch routers and task workers.
+   *
+   * - **Routers (`isRouterKey`)**: never use automatic `output`; for `write`, only permit `router_reply` and
+   *   `send_sticker`; confined strictly to their own `session.chat` and its direct child thread chats.
+   * - **Task workers**: omit `requested` -> default boundary (`session.chat`, i.e., Thread Chat); explicit
+   *   `requested` allows `session.chat` and its child threads, plus the enclosing regular `'group'` parent of a
+   *   Thread Chat worker (NEVER `'topic'`), plus explicitly routed extra chats when `!isolateChats` and neither chat
+   *   is direct or topic-scoped.
    */
-  onStored(message: ImStoredMessage): void {
-    this.rememberUserName(message.sender.id, message.sender.name)
-    const threadId = message.thread?.id
-    if (threadId === undefined || threadId === '') return
-    const chat = message.chat.key
-    const rootId = message.thread?.root
-    const quotedId = message.quote === undefined ? undefined : splitKey(message.quote.key).id
-    if (rootId === undefined && quotedId === undefined) return
+  async resolveChat(
+    request: ImResolveChatRequestLike,
+    next: () => Promise<ImChatLike>,
+  ): Promise<ImChatLike> {
+    const { session } = request
 
-    for (const task of this.tasks.list()) {
-      const worker = this.im.sessions.get(task.session)
-      if (worker === undefined) continue
-      const chatBindings = worker.bindings.filter(b => b.chat === chat && b.writable && b.thread !== undefined)
-      if (chatBindings.length === 0) continue
-      if (chatBindings.some(b => b.thread === threadId)) continue
-      const matchesRoot = (rootId !== undefined && chatBindings.some(b => b.thread === rootId))
-        || (quotedId !== undefined && chatBindings.some(b => b.thread === quotedId))
-      if (!matchesRoot) continue
-      void this.bindWorkerThread(task.session, chat, threadId).catch((err: unknown) => {
-        this.logger.warn('im-dispatch: failed dynamic thread bind %s -> %s: %s', task.session, threadId, String(err))
-      })
+    if (isRouterKey(session.key)) {
+      if (request.kind === 'output') {
+        throw new ImError('access', 'Router sessions do not use automatic output.')
+      }
+      if (request.kind === 'write' && request.purpose !== 'router_reply' && request.purpose !== 'send_sticker') {
+        throw new ImError('access', `Router sessions may not use ${request.purpose}; use router_reply instead.`)
+      }
+      if (request.requested === undefined) {
+        return await next()
+      }
+      const homeChatKey = session.chat
+      if (homeChatKey === undefined) {
+        throw new ImError('access', 'This router session has no default chat.')
+      }
+      const candidate = this.findKnownChat(request.requested, splitKey(homeChatKey).bot)
+      if (candidate === undefined) {
+        return await next()
+      }
+      if (candidate.key === homeChatKey || candidate.parent === homeChatKey) {
+        return await next()
+      }
+      throw new ImError('access', `Router session ${session.key} may not access chat ${candidate.key}.`)
     }
+
+    const task = this.tasks.of(session.sessionId)
+    if (task !== undefined && this.isDispatchTask(task)) {
+      if (request.requested === undefined) {
+        return await next()
+      }
+      const homeChatKey = session.chat ?? task.chat
+      const homeChat = homeChatKey !== undefined ? this.im.chat?.(homeChatKey) : undefined
+      const preferredBot = homeChat?.bot ?? (homeChatKey !== undefined ? splitKey(homeChatKey).bot : undefined)
+      const candidate = this.findKnownChat(request.requested, preferredBot)
+      if (candidate === undefined) {
+        return await next()
+      }
+      if (candidate.key === homeChatKey || (candidate.parent !== undefined && candidate.parent === homeChatKey)) {
+        return await next()
+      }
+      const parentKey = homeChat?.ref.type === 'thread' ? this.parentChatKeyOf(homeChat.key) : undefined
+      const parentChat = parentKey !== undefined ? this.im.chat?.(parentKey) : undefined
+      const isTopicWorker = homeChat?.ref.type === 'thread'
+        && (parentChat?.ref.type === 'topic' || homeChat.ref.parent?.type === 'topic')
+
+      // Feishu regular group Worker parent relaxation: allow read & write on the enclosing regular 'group' (NOT 'topic').
+      if (
+        homeChat?.ref.type === 'thread'
+        && parentChat !== undefined
+        && candidate.key === parentChat.key
+        && parentChat.ref.type === 'group'
+        && (request.kind === 'read' || request.kind === 'write')
+      ) {
+        return parentChat
+      }
+
+      // Isolation & DM leak guard (also strictly isolates topic-mode thread workers).
+      if (
+        this.config.isolateChats
+        || this.isDirectChat(candidate.key)
+        || (homeChatKey !== undefined && this.isDirectChat(homeChatKey))
+        || isTopicWorker
+      ) {
+        throw new ImError('access', `This session may not access chat ${candidate.key}.`)
+      }
+
+      // Routed extra chats (when !isolateChats, neither chat is direct, and not a topic-mode worker).
+      const extras = this.extraChats.get(session.sessionId)
+      if (extras !== undefined && extras.size > 0) {
+        if (extras.has(candidate.key)) return candidate
+        if (candidate.parent !== undefined && extras.has(candidate.parent)) return candidate
+        if (candidate.ref.type === 'group') {
+          for (const extraKey of extras) {
+            const extraChat = this.im.chat?.(extraKey)
+            if (extraChat?.ref.type === 'thread' && this.parentChatKeyOf(extraKey) === candidate.key) {
+              return candidate
+            }
+          }
+        }
+      }
+
+      return await next()
+    }
+
+    return await next()
   }
 
   /** Clear router delivery cursor when a router session is `/clear` or `/new` reset. */
@@ -581,6 +584,8 @@ export class DispatchHost {
     this.pendingRouterReactions.delete(record.key)
     this.routerWakeKind.delete(record.sessionId)
     this.routerLastBatchLastMsg.delete(record.sessionId)
+    this.routerTurnState.delete(record.sessionId)
+    this.stepCounts.delete(record.sessionId)
     const { store } = await this.opened
     if (record.key.startsWith(DISPATCHER_CHAT_PREFIX)) {
       const chatKey = record.key.slice(DISPATCHER_CHAT_PREFIX.length)
@@ -596,48 +601,13 @@ export class DispatchHost {
         await store.chats.put(chatKey, rest)
         this.chats.set(chatKey, rest)
       })
-      return
-    }
-    if (record.key.startsWith(DISPATCHER_TOPIC_PREFIX)) {
-      const body = record.key.slice(DISPATCHER_TOPIC_PREFIX.length)
-      const lastColon = body.lastIndexOf(':')
-      if (lastColon <= 0) return
-      const chatKey = body.slice(0, lastColon)
-      const threadId = body.slice(lastColon + 1)
-      await this.serial(async () => {
-        const current = store.chats.get(chatKey) ?? this.chats.get(chatKey)
-        if (current === undefined) return
-        const nextCursors = dropRecordKey(current.topicCursors, threadId)
-        const nextTaskCursors = dropRecordKey(current.topicTaskCursors, threadId)
-        const nextTaskFloors = dropRecordKey(current.topicTaskFloorIds, threadId)
-        if (
-          nextCursors === current.topicCursors
-          && nextTaskCursors === current.topicTaskCursors
-          && nextTaskFloors === current.topicTaskFloorIds
-        ) {
-          return
-        }
-        const {
-          topicCursors: _dropCursors,
-          topicTaskCursors: _dropTaskCursors,
-          topicTaskFloorIds: _dropTaskFloors,
-          ...rest
-        } = current
-        const nextChat: DispatchChat = {
-          ...rest,
-          ...nextCursors === undefined ? {} : { topicCursors: nextCursors },
-          ...nextTaskCursors === undefined ? {} : { topicTaskCursors: nextTaskCursors },
-          ...nextTaskFloors === undefined ? {} : { topicTaskFloorIds: nextTaskFloors },
-        }
-        await store.chats.put(chatKey, nextChat)
-        this.chats.set(chatKey, nextChat)
-      })
     }
   }
 
   /**
    * 5-round router guardrail (`agent/pre-step`): warns on step `maxRouterSteps`, injects final stop order on
-   * `maxRouterSteps + 1`, and rejects runaway loops beyond `maxRouterSteps + 1`.
+   * `maxRouterSteps + 1`, and rejects runaway loops beyond `maxRouterSteps + 1`. Also tracks whether the current
+   * router turn carries a `trigger="direct"` wake so `onTurnStopping` can catch dropped plain-text replies.
    */
   async beforeStep(
     payload: { agent: AgentLike; messages: PreStepMessageLike[]; turn: number; step: number; signal: AbortSignal },
@@ -649,6 +619,19 @@ export class DispatchHost {
     const prev = this.stepCounts.get(sid)
     const steps = prev !== undefined && prev.turn === payload.turn ? prev.steps + 1 : 1
     this.stepCounts.set(sid, { turn: payload.turn, steps })
+
+    const state = this.ensureRouterTurnState(sid, payload.turn)
+    const freshDirect = hasDirectWakeHeader(payload.messages)
+    if (freshDirect) {
+      state.direct = true
+      // A newly steered direct wake in the middle of an ambient/multi-step turn requires its own outward action.
+      if (steps > 1) {
+        state.acted = false
+        state.nudged = false
+      }
+    } else if (steps === 1 && this.routerWakeKind.get(sid) === 'direct') {
+      state.direct = true
+    }
 
     const limit = this.config.maxRouterSteps
     if (steps < limit) return await next()
@@ -663,6 +646,78 @@ export class DispatchHost {
       ? `⚠️ [Router 步数上限提醒] 当前已是本轮第 ${steps}/${limit} 步。请在当前步骤立即收口：能直接答复的用 router_reply 简短回答，需要调查/写代码/查文档/耗时处理的立刻用 create_task / route_messages_to_task / steer_task 派发给后台 Worker，不要继续调用只读搜索工具。`
       : `⛔ [Router 步数已达硬上限 ${steps}] 禁止继续发起新的调研/搜索工具，请立即结束本轮！`
     return { ...decision, messages: [...decision.messages, guardrailNotice(notice)] }
+  }
+
+  /** Observe external outward router tools (e.g. `send_sticker`) through `session/event`. */
+  onSessionEvent(session: LiveSessionLike, event: SessionEventLike): void {
+    const state = this.routerTurnState.get(session.id)
+    if (state === undefined || event.data?.turn !== state.turn) return
+    if (event.type === 'tool/call') {
+      const name = event.data.name
+      const callId = event.data.callId
+      if (typeof name === 'string' && typeof callId === 'string' && EXTERNAL_OUTWARD_ROUTER_TOOLS.has(name)) {
+        state.pendingExternalCalls.set(callId, name)
+      }
+      return
+    }
+    if (event.type === 'tool/result') {
+      const callId = event.data.message?.source?.callId
+      if (callId !== undefined && state.pendingExternalCalls.has(callId)) {
+        state.pendingExternalCalls.delete(callId)
+        if (event.data.message?.isError !== true) state.acted = true
+      }
+    }
+  }
+
+  /**
+   * Direct-reply safety net (`agent/turn-stopping`): routers run with `output: "none"`, so plain text never reaches
+   * the chat. If a `trigger="direct"` turn tries to stop without having called any outward tool, steer it once so the
+   * model can immediately invoke `router_reply` / `create_task` (or explicitly confirm intentional silence).
+   */
+  onTurnStopping(payload: { agent: AgentLike; turn: number; signal?: AbortSignal }): void {
+    if (payload.signal?.aborted === true) return
+    if (this.peek(payload.agent)?.kind !== 'dispatcher') return
+    if (typeof payload.agent.steer !== 'function') return
+
+    const sid = payload.agent.session.id
+    const state = this.routerTurnState.get(sid)
+    if (state === undefined || state.turn !== payload.turn) return
+    if (!state.direct || state.acted || state.nudged) return
+
+    const stepInfo = this.stepCounts.get(sid)
+    if (stepInfo !== undefined && stepInfo.turn === payload.turn && stepInfo.steps >= this.config.maxRouterSteps) {
+      return
+    }
+
+    state.nudged = true
+    this.logger.warn(
+      'im-dispatch: router %s attempted to end direct turn %d without calling any outward tool; steering retry',
+      sid,
+      payload.turn,
+    )
+    payload.agent.steer(guardrailNotice(
+      '⚠️ [系统提醒：你的纯文本输出不会发给用户！] 本轮是用户直接触发（trigger="direct"），但你还没有调用任何对外工具（router_reply / create_task / route_messages_to_task / steer_task / send_sticker / configure_chat）。你刚才写的纯文本只留在内部会话记录里，群里/私聊完全看不到！如需回复请立即调用 router_reply（或 send_sticker）；如需查证或动手请立即调用 create_task / route_messages_to_task / steer_task；仅当按隐私/边界硬规则确实必须完全静默不回应时，才不调用工具直接结束。',
+      'Router 未调工具直接输出纯文本提醒',
+    ))
+  }
+
+  private ensureRouterTurnState(sessionId: string, turn: number): RouterTurnState {
+    const existing = this.routerTurnState.get(sessionId)
+    if (existing !== undefined && existing.turn === turn) return existing
+    const fresh: RouterTurnState = {
+      turn,
+      direct: false,
+      acted: false,
+      nudged: false,
+      pendingExternalCalls: new Map(),
+    }
+    this.routerTurnState.set(sessionId, fresh)
+    return fresh
+  }
+
+  private markRouterActed(sessionId: string): void {
+    const state = this.routerTurnState.get(sessionId)
+    if (state !== undefined) state.acted = true
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -718,14 +773,14 @@ export class DispatchHost {
           taskId: task.id,
         })),
       })
-      await this.grant(task.session, [message])
+      await this.recordExtraChat(task, message.chat.key)
       await this.deliverMessagesToTask(task, [message])
       deliveredTaskSessions.push(task.session)
     }
 
-    // Tier 2: Opt-in automatic thread follow-up for unaddressed messages inside a bound task thread.
+    // Tier 2: Opt-in automatic thread follow-up for unaddressed messages inside a Thread Chat owned by a task.
     const tier2Blocked: ImTaskLike[] = []
-    if (!addressed && !message.sender.self && message.thread !== undefined) {
+    if (!addressed && !message.sender.self && message.chat.ref.type === 'thread') {
       const threadTasks = this.findThreadTasks(message).filter(task => !matchedTaskIds.has(task.id))
       for (const task of threadTasks) {
         if (task.followThread !== true) continue
@@ -733,16 +788,13 @@ export class DispatchHost {
           tier2Blocked.push(task)
           continue
         }
-        if (message.thread.id !== undefined) {
-          await this.bindWorkerThread(task.session, message.chat.key, message.thread.id)
-        }
         this.recordDelivery(task.session, message.key, { kind: 'thread', taskId: task.id })
         await this.deliverMessagesToTask(task, [message], this.threadFollowupNotice(message))
         deliveredTaskSessions.push(task.session)
       }
     }
 
-    // Tier 3: Per-chat / per-topic full-context router wake when addressed and not cut,
+    // Tier 3: Per-chat full-context router wake when addressed and not cut,
     // or debounced ambient wake when chat wakeMode allows it.
     const cut = matched.some(({ rule }) => rule.mode === 'cut')
     const main = addressed && !cut
@@ -825,7 +877,7 @@ export class DispatchHost {
       })
     }
 
-    const thread = this.desiredWorkerThread(message)
+    const workerChatKey = await this.resolveWorkerChat(message)
     const start: ImTaskStartLike = {
       owner: router.sessionId,
       title,
@@ -835,12 +887,7 @@ export class DispatchHost {
       worker: workerComposition(this.config),
       output: this.config.workerOutput,
       placement: {
-        bindings: [{
-          chat: message.chat.key,
-          writable: true,
-          home: true,
-          ...thread === undefined ? {} : { thread },
-        }],
+        chat: workerChatKey,
         trigger: message,
       },
       id: operationId(router.sessionId, `slash-skill:${message.key}`),
@@ -859,12 +906,11 @@ export class DispatchHost {
       const reason = resolved.extensions.authReason ?? `使用 /${parsed.token} 需要以上能力授权`
       const reqResult = await auth.requestCapabilities!({
         sessionId: task.session,
-        chat: message.chat.key,
+        chat: workerChatKey,
         capabilities,
         reason,
         ...resolved.extensions.authTitle === undefined ? {} : { title: resolved.extensions.authTitle },
         quote: message.key,
-        ...thread === undefined ? {} : { thread },
         operationId: operationId(task.session, `auto-auth:${message.key}`),
         ...message.sender.id
           ? { requester: { id: message.sender.id, ...message.sender.name === undefined ? {} : { name: message.sender.name } } }
@@ -955,7 +1001,7 @@ export class DispatchHost {
         candidates.push(ownerTask)
       }
     }
-    if (candidates.length === 0 && event.message.thread !== undefined) {
+    if (candidates.length === 0 && event.message.chat.ref.type === 'thread') {
       for (const task of this.findThreadTasks(event.message)) {
         if (task.followThread === true) candidates.push(task)
       }
@@ -970,7 +1016,7 @@ export class DispatchHost {
       return
     }
 
-    if (this.effectiveWakeMode(this.chats.get(event.chat.key)) === 'mention') return
+    if (this.effectiveWakeMode(event.chat.key) === 'mention') return
 
     const router = await this.learn(event.message)
     if (this.disposed) return
@@ -1057,7 +1103,6 @@ export class DispatchHost {
     try {
       const receipt = await this.im.send(message.chat.key, refusalContent(owner), {
         quote: message.key,
-        ...message.thread === undefined ? {} : { thread: message.thread.id },
       })
       this.ephemeral.mark(receipt.message?.key)
     } catch (error) {
@@ -1071,9 +1116,25 @@ export class DispatchHost {
     const saved = this.promptOverrides
     const base = role.kind === 'dispatcher'
       ? (saved?.main?.trim() ? saved.main : (this.config.prompts.main ?? DEFAULT_DISPATCHER_PROMPT))
-      : (saved?.worker?.trim() ? saved.worker : (this.config.prompts.worker ?? workerPrompt(this.config.workerOutput !== 'none')))
+      : (saved?.worker?.trim()
+        ? saved.worker
+        : (this.config.prompts.worker ?? workerPrompt(
+          this.config.workerOutput !== 'none',
+          this.workerPromptContext(role.record, role.task),
+        )))
     const extra = this.hooks.prompts?.(role.kind === 'dispatcher' ? 'router' : 'worker') ?? []
     return [base, ...extra.filter(text => text.trim() !== '')].join('\n\n')
+  }
+
+  private workerPromptContext(record: ImHostedRecord, task: ImTaskLike): WorkerPromptContext | undefined {
+    const homeChatKey = record.chat ?? task.chat
+    const homeChat = homeChatKey !== undefined ? this.im.chat?.(homeChatKey) : undefined
+    if (homeChat?.ref.type !== 'thread') return undefined
+    const parentKey = this.parentChatKeyOf(homeChat.key)
+    if (parentKey === undefined) return undefined
+    const parentChat = this.im.chat?.(parentKey)
+    if (parentChat?.ref.type !== 'group') return undefined
+    return { threadChat: homeChat.key, parentGroupChat: parentChat.key }
   }
 
   /** Runtime Chronicle prompt overrides, read by ChronicleService. */
@@ -1154,21 +1215,22 @@ export class DispatchHost {
   /** Send one direct markdown answer from a Router without opening a streaming task turn. */
   async routerReply(
     caller: AgentLike,
-    request: { text: string; quote?: string; chat?: string; thread?: boolean },
+    request: { text: string; quote?: string; chat?: string },
     callId: string,
     signal?: AbortSignal,
   ): Promise<{ status: string; messageKey?: string }> {
     await this.opened
     const role = this.dispatcherOf(caller)
-    if (this.im.send === undefined) {
+    if (this.im.sendMarkdown === undefined) {
       throw new ImError('unavailable', 'The IM host cannot send direct router replies in this environment.')
     }
     const text = request.text.trim()
     if (!text) throw new ImError('capacity', 'router_reply text must not be empty.')
-    const chat = this.chatOf(role.record, request.chat)
+    const trigger = this.activeTriggerOf(role.record.sessionId)
+    const resolved = await this.resolveTargetChat(role.record, 'write', 'router_reply', request.chat, trigger)
+    const chat = resolved.key
     const wakeKind = this.routerWakeKind.get(role.record.sessionId) ?? 'direct'
-    const chatRecord = this.chats.get(chat)
-    const replyMode = this.effectiveReplyMode(chatRecord)
+    const replyMode = this.effectiveReplyMode(chat)
     let proactiveHistory: number[] | undefined
     if (wakeKind === 'ambient') {
       if (replyMode === 'mention_only') {
@@ -1190,22 +1252,16 @@ export class DispatchHost {
       }
     }
 
-    const trigger = this.activeTriggerOf(role.record.sessionId)
     const quoted = request.quote !== undefined
-      ? this.lookup(chat, request.quote)
+      ? this.lookup(chat, request.quote, { allowThreadRoot: true })
       : (trigger?.chat.key === chat ? trigger : undefined)
-    const thread = request.thread === true
-      ? (quoted?.thread?.id ?? (quoted !== undefined ? splitKey(quoted.key).id : true))
-      : request.thread === false
-        ? undefined
-        : quoted?.thread?.id
 
-    const receipt = await this.im.send(
+    const receipt = await this.im.sendMarkdown(
       chat,
-      { type: 'markdown', attrs: { content: request.text }, children: [] },
+      request.text,
       {
+        session: role.record.sessionId,
         ...quoted === undefined ? {} : { quote: quoted.key },
-        ...thread === undefined ? {} : { thread },
         operationId: operationId(role.record.sessionId, callId),
         ...signal === undefined ? {} : { signal },
       },
@@ -1217,22 +1273,28 @@ export class DispatchHost {
       proactiveHistory.push(this.now())
       this.proactiveReplies.set(chat, proactiveHistory)
     }
+    this.markRouterActed(role.record.sessionId)
     return {
       status: receipt.status,
       ...receipt.message?.key === undefined ? {} : { messageKey: receipt.message.key },
     }
   }
 
-  /** Start a background task, automatically confining writes to a reply thread where {@link autoThreads} allows. */
+  /** Start a background task, automatically deriving a child Thread Chat where `autoThread` and platform allow. */
   async startTask(caller: AgentLike, request: TaskRequest, callId: string): Promise<ImTaskLike> {
     await this.opened
     const role = this.dispatcherOf(caller)
-    const chat = this.chatOf(role.record, request.chat)
+    const trigger = this.activeTriggerOf(role.record.sessionId)
+    const resolved = await this.resolveTargetChat(role.record, 'read', 'create_task', request.chat, trigger)
+    const chat = resolved.key
     const all: ImStoredMessage[] = []
     for (const token of request.messages ?? []) all.push(this.lookup(chat, token))
     if (request.range !== undefined) for (const message of this.span(chat, request.range)) all.push(message)
-    const bind: ImStoredMessage | undefined = all.find(message => message.addressed)
-      ?? all[0] ?? this.activeTriggerOf(role.record.sessionId)
+    // Anchor the thread (and the worker's first answer) on the newest addressed message: an earlier bare
+    // `@bot` ping carries no request, and choosing it put the whole task under that message instead.
+    const ordered = [...all].sort((left, right) => left.seq - right.seq)
+    const bind: ImStoredMessage | undefined = ordered.findLast(message => message.addressed)
+      ?? ordered.at(-1) ?? trigger
     if (bind === undefined) {
       throw new ImError('capacity', 'Name the messages that carry the request, with messages or range.')
     }
@@ -1243,7 +1305,7 @@ export class DispatchHost {
     if (all.length > this.config.maxTaskMessages) {
       throw new ImError('capacity', `Name at most ${this.config.maxTaskMessages} messages in one task start.`)
     }
-    const thread = this.desiredWorkerThread(bind)
+    const workerChatKey = await this.resolveWorkerChat(bind)
     const start: ImTaskStartLike = {
       owner: role.record.sessionId,
       title: request.title,
@@ -1251,12 +1313,7 @@ export class DispatchHost {
       worker: workerComposition(this.config),
       output: this.config.workerOutput,
       placement: {
-        bindings: [{
-          chat: bind.chat.key,
-          writable: true,
-          home: true,
-          ...thread === undefined ? {} : { thread },
-        }],
+        chat: workerChatKey,
         trigger: bind,
       },
       id: operationId(role.record.sessionId, callId),
@@ -1265,6 +1322,7 @@ export class DispatchHost {
     }
     const task = await this.tasks.start(start)
     for (const msg of all) this.recordDelivery(task.session, msg.key, { kind: 'dispatch', taskId: task.id })
+    this.markRouterActed(role.record.sessionId)
     return task
   }
 
@@ -1284,8 +1342,12 @@ export class DispatchHost {
     ) {
       throw new ImError('access', `This session has no task #${id}.`)
     }
-    const messages = refs.map(ref => this.lookup(this.chatOf(role.record, ref.chat), ref.message))
     const trigger = this.activeTriggerOf(role.record.sessionId)
+    const messages: ImStoredMessage[] = []
+    for (const ref of refs) {
+      const resolved = await this.resolveTargetChat(role.record, 'read', 'route_messages_to_task', ref.chat, trigger)
+      messages.push(this.lookup(resolved.key, ref.message))
+    }
     const auth = this.auth?.()
     if (auth !== undefined) {
       const triggerBlocked = trigger !== undefined && !auth.canInteract(owned.session, trigger.sender?.id ?? '')
@@ -1296,8 +1358,10 @@ export class DispatchHost {
         throw new ImError('access', `Task #${id} is exclusive to ${ownerLabel}; start a new task with create_task instead.`)
       }
     }
-    for (const msg of messages) this.recordDelivery(owned.session, msg.key, { kind: 'dispatch', taskId: owned.id })
-    await this.grant(owned.session, messages)
+    for (const msg of messages) {
+      this.recordDelivery(owned.session, msg.key, { kind: 'dispatch', taskId: owned.id })
+      await this.recordExtraChat(owned, msg.chat.key)
+    }
     const delivered = await this.deliverMessagesToTask(owned, messages)
     this.chronicle?.recordTaskRouted(
       delivered,
@@ -1305,6 +1369,7 @@ export class DispatchHost {
       messages.map(m => `[${senderName(m)}] ${m.text}`).join(' | '),
       `route:${owned.id}:${messages.map(m => m.key).join(',')}`,
     )
+    this.markRouterActed(role.record.sessionId)
     return { task: delivered, messages }
   }
 
@@ -1337,17 +1402,18 @@ export class DispatchHost {
       throw new ImError('access', `Task #${id} is exclusive to ${ownerLabel}; start a new task with create_task instead.`)
     }
 
-    const targetChat = chatToken === undefined ? trigger?.chat.key : this.chatOf(role.record, chatToken)
-    if (trigger !== undefined && (targetChat === undefined || trigger.chat.key === targetChat)) {
-      await this.grant(task.session, [trigger])
-    } else if (targetChat !== undefined) {
-      await this.grantChatFallback(task.session, targetChat)
+    const targetChat = chatToken === undefined
+      ? (trigger?.chat.key ?? role.record.chat)
+      : (await this.resolveTargetChat(role.record, 'read', 'steer_task', chatToken, trigger)).key
+    if (targetChat !== undefined) {
+      await this.recordExtraChat(task, targetChat)
     }
 
     const prefix = trigger === undefined ? '' : `[来自会话 ${trigger.chat.key} / #${trigger.seq} ${senderName(trigger)}] `
     const opKey = operationId(role.record.sessionId, callId)
     const updated = await this.tasks.message(role.record.sessionId, id, `${prefix}${body}`, { id: opKey })
     this.chronicle?.recordTaskRouted(updated, targetChat ?? updated.chat, body, `steer:${opKey}`)
+    this.markRouterActed(role.record.sessionId)
     return updated
   }
 
@@ -1439,7 +1505,9 @@ export class DispatchHost {
   async removeRule(caller: AgentLike, id: number): Promise<RouteRuleView> {
     const role = this.roleOf(caller)
     const callerChat = role.kind === 'dispatcher' ? this.homeChatOf(role.record) : undefined
-    return await this.removeRuleFor(role.kind === 'worker' ? role.task : undefined, id, callerChat)
+    const removed = await this.removeRuleFor(role.kind === 'worker' ? role.task : undefined, id, callerChat)
+    if (role.kind === 'dispatcher') this.markRouterActed(role.record.sessionId)
+    return removed
   }
 
   async panelRemoveRule(id: number): Promise<RouteRuleView> {
@@ -1505,7 +1573,11 @@ export class DispatchHost {
       throw new ImError('capacity', 'The search cursor is not one an earlier search returned.')
     }
     signal.throwIfAborted()
-    const chat = this.chatOf(role.record, request.chat)
+    const trigger = role.kind === 'dispatcher'
+      ? this.activeTriggerOf(role.record.sessionId)
+      : this.triggerOf(role.record.sessionId)
+    const resolved = await this.resolveTargetChat(role.record, 'read', 'im_search', request.chat, trigger)
+    const chat = resolved.key
     const limit = request.pages * this.config.searchPageSize
     const window = this.im.history.before(chat, cursor ?? Number.MAX_SAFE_INTEGER, limit)
     let errors: { count: number; first: string } | undefined
@@ -1559,7 +1631,11 @@ export class DispatchHost {
   async configureChat(caller: AgentLike, request: ConfigureChatRequest): Promise<ChatConfigView> {
     await this.opened
     const role = this.dispatcherOf(caller)
-    return await this.configureChatFor(this.chatOf(role.record, request.chat), request)
+    const trigger = this.activeTriggerOf(role.record.sessionId)
+    const resolved = await this.resolveTargetChat(role.record, 'read', 'configure_chat', request.chat, trigger)
+    const view = await this.configureChatFor(resolved.key, request)
+    this.markRouterActed(role.record.sessionId)
+    return view
   }
 
   /**
@@ -1617,11 +1693,8 @@ export class DispatchHost {
         firstSeenAt: current.firstSeenAt,
         ...current.name === undefined ? {} : { name: current.name },
         ...current.deliveredSeq === undefined ? {} : { deliveredSeq: current.deliveredSeq },
-        ...current.topicCursors === undefined ? {} : { topicCursors: current.topicCursors },
         ...current.deliveredTasks === undefined ? {} : { deliveredTasks: current.deliveredTasks },
         ...current.deliveredTaskFloorId === undefined ? {} : { deliveredTaskFloorId: current.deliveredTaskFloorId },
-        ...current.topicTaskCursors === undefined ? {} : { topicTaskCursors: current.topicTaskCursors },
-        ...current.topicTaskFloorIds === undefined ? {} : { topicTaskFloorIds: current.topicTaskFloorIds },
       }
       const wakeMode = request.wakeMode ?? current.wakeMode
       if (wakeMode !== undefined) next.wakeMode = wakeMode
@@ -1648,9 +1721,9 @@ export class DispatchHost {
       return next
     })
 
-    if (this.effectiveWakeMode(updated) === 'mention') {
+    if (this.effectiveWakeMode(chatKey) === 'mention') {
       for (const [key, entry] of this.ambientTimers) {
-        if (entry.message?.chat.key === chatKey) {
+        if (entry.message?.chat.key === chatKey || this.parentChatKeyOf(entry.message?.chat.key ?? '') === chatKey) {
           if ((this.pendingRouterReactions.get(key)?.length ?? 0) > 0) {
             delete entry.message
           } else {
@@ -1703,20 +1776,38 @@ export class DispatchHost {
     return out
   }
 
-  private effectiveWakeMode(chat: DispatchChat | undefined): ChatWakeMode {
-    return chat?.wakeMode ?? 'mention'
+  private parentChatKeyOf(chatKey: string): string | undefined {
+    const live = this.im.chat?.(chatKey)
+    if (live !== undefined) {
+      if (live.ref.type !== 'thread') return undefined
+      if (live.parent !== undefined) return live.parent
+      if (live.ref.parent !== undefined) return `${live.bot}|${live.ref.parent.id}`
+      return undefined
+    }
+    const { bot, id } = splitKey(chatKey)
+    const hash = id.lastIndexOf('#')
+    return bot && hash > 0 ? `${bot}|${id.slice(0, hash)}` : undefined
   }
 
-  private effectiveReplyMode(chat: DispatchChat | undefined): ChatReplyMode {
-    return chat?.replyMode ?? 'mention_only'
+  private parentDispatchChatOf(chatKey: string): DispatchChat | undefined {
+    const parentKey = this.parentChatKeyOf(chatKey)
+    return parentKey === undefined ? undefined : this.chats.get(parentKey)
+  }
+
+  private effectiveWakeMode(chatKey: string): ChatWakeMode {
+    return this.chats.get(chatKey)?.wakeMode ?? this.parentDispatchChatOf(chatKey)?.wakeMode ?? 'mention'
+  }
+
+  private effectiveReplyMode(chatKey: string): ChatReplyMode {
+    return this.chats.get(chatKey)?.replyMode ?? this.parentDispatchChatOf(chatKey)?.replyMode ?? 'mention_only'
   }
 
   private chatConfigView(chatKey: string, chat: DispatchChat | undefined): ChatConfigView {
     return {
       chat: chatKey,
       ...chat?.name === undefined ? {} : { name: chat.name },
-      wakeMode: this.effectiveWakeMode(chat),
-      replyMode: this.effectiveReplyMode(chat),
+      wakeMode: chat?.wakeMode ?? 'mention',
+      replyMode: chat?.replyMode ?? 'mention_only',
       watchTopics: chat?.watchTopics === undefined ? [] : [...chat.watchTopics],
       ...chat?.watchNote === undefined ? {} : { watchNote: chat.watchNote },
       ...chat?.replyPolicy === undefined ? {} : { replyPolicy: chat.replyPolicy },
@@ -1731,32 +1822,74 @@ export class DispatchHost {
     return this.triggerOf(routerSessionId)
   }
 
-  /** Whether `chatKey` names a private/direct chat (from stored metadata, live IM host, or platform id prefix). */
+  /** Whether `chatKey` names a private/direct chat (from live IM host, stored metadata, or platform id prefix). */
   isDirectChat(chatKey: string): boolean {
+    const live = this.im.chat?.(chatKey)
+    if (live !== undefined) {
+      if (isDirectType(live.ref.type)) return true
+      if (live.ref.type === 'thread') {
+        if (live.ref.parent !== undefined) return isDirectType(live.ref.parent.type)
+        if (live.parent !== undefined) return this.isDirectChat(live.parent)
+      }
+      return false
+    }
     const stored = this.chats.get(chatKey)
     if (stored !== undefined) return isDirectType(stored.type)
-    const live = this.im.chat?.(chatKey)
-    if (live !== undefined) return isDirectType(live.ref.type)
     const id = splitKey(chatKey).id
     return id.startsWith('user:') || id.startsWith('dm:') || id.startsWith('p2p:')
   }
 
-  /** Home chat key bound to a hosted session record, if any. */
+  /** Default chat key of a hosted session record, if any. */
   private homeChatOf(record: ImHostedRecord): string | undefined {
-    const taskChat = this.tasks.of(record.sessionId)?.chat
-    if (taskChat !== undefined) return taskChat
-    return record.bindings.find(b => b.home === true)?.chat ?? record.bindings[0]?.chat
+    return this.tasks.of(record.sessionId)?.chat ?? record.chat
+  }
+
+  /**
+   * Whether `chatKey` falls inside `task`'s worker chat scope (its home chat, direct child thread, regular-group
+   * parent of a thread worker, or an explicitly routed extra chat when not isolated).
+   */
+  private isChatInWorkerScope(task: ImTaskLike, chatKey: string): boolean {
+    if (task.chat === chatKey) return true
+    const homeChat = this.im.chat?.(task.chat)
+    const targetChat = this.im.chat?.(chatKey)
+    if (targetChat?.parent !== undefined && targetChat.parent === task.chat) return true
+    const homeParentKey = homeChat?.ref.type === 'thread' ? this.parentChatKeyOf(homeChat.key) : undefined
+    const homeParentChat = homeParentKey !== undefined ? this.im.chat?.(homeParentKey) : undefined
+    const isTopicWorker = homeChat?.ref.type === 'thread'
+      && (homeParentChat?.ref.type === 'topic' || homeChat.ref.parent?.type === 'topic')
+    if (
+      homeChat?.ref.type === 'thread'
+      && homeParentChat !== undefined
+      && homeParentChat.key === chatKey
+      && homeParentChat.ref.type === 'group'
+    ) {
+      return true
+    }
+    if (this.config.isolateChats || this.isDirectChat(task.chat) || this.isDirectChat(chatKey) || isTopicWorker) {
+      return false
+    }
+    const extras = this.extraChats.get(task.session)
+    if (extras === undefined || extras.size === 0) return false
+    if (extras.has(chatKey)) return true
+    if (targetChat?.parent !== undefined && extras.has(targetChat.parent)) return true
+    if (targetChat?.ref.type === 'group') {
+      for (const extraKey of extras) {
+        const extraChat = this.im.chat?.(extraKey)
+        if (extraChat?.ref.type === 'thread' && this.parentChatKeyOf(extraKey) === chatKey) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /**
    * Whether `task` may be exposed to (or acted upon from) `currentChatKey`.
    * Direct/private-chat tasks are NEVER exposed to any other chat; when `isolateChats` is true, every chat sees only
-   * tasks belonging to or explicitly bound to that chat.
+   * tasks in its own scope (including child thread tasks of a regular group).
    */
   private isTaskVisibleInChat(task: ImTaskLike, currentChatKey: string): boolean {
-    if (task.chat === currentChatKey) return true
-    const worker = this.im.sessions.get(task.session)
-    if (worker?.bindings.some(b => b.chat === currentChatKey) === true) return true
+    if (this.isChatInWorkerScope(task, currentChatKey)) return true
     if (this.config.isolateChats) return false
     if (this.isDirectChat(task.chat)) return false
     return true
@@ -1768,18 +1901,21 @@ export class DispatchHost {
       if (!this.isTaskVisibleInChat(task, chatKey)) return false
       if (!task.wantedTopics || task.wantedTopics.length === 0) return false
       if (task.topicScope === 'all') return true
-      const worker = this.im.sessions.get(task.session)
-      return task.chat === chatKey || worker?.bindings.some(b => b.chat === chatKey) === true
+      return this.isChatInWorkerScope(task, chatKey)
     })
   }
 
   private shouldAmbientWake(chatKey: string): boolean {
-    const chat = this.chats.get(chatKey)
-    const mode = this.effectiveWakeMode(chat)
+    const mode = this.effectiveWakeMode(chatKey)
     if (mode === 'mention') return false
     if (mode === 'auto') return true
-    if (this.effectiveReplyMode(chat) === 'proactive') return true
-    if ((chat?.watchTopics?.length ?? 0) > 0 || Boolean(chat?.watchNote) || Boolean(chat?.replyPolicy)) return true
+    if (this.effectiveReplyMode(chatKey) === 'proactive') return true
+    const own = this.chats.get(chatKey)
+    const parent = this.parentDispatchChatOf(chatKey)
+    const watchTopics = own?.watchTopics ?? parent?.watchTopics
+    const watchNote = own?.watchNote ?? parent?.watchNote
+    const replyPolicy = own?.replyPolicy ?? parent?.replyPolicy
+    if ((watchTopics?.length ?? 0) > 0 || Boolean(watchNote) || Boolean(replyPolicy)) return true
     return this.hasWatchedTasks(chatKey)
   }
 
@@ -1844,18 +1980,10 @@ export class DispatchHost {
 
     const anchor = message ?? queuedReactions[queuedReactions.length - 1]!.message
     const chatKey = anchor.chat.key
-    const isTopicRouter = anchor.chat.ref.type === 'topic' && anchor.thread?.id !== undefined
-    const topicThreadId = isTopicRouter ? anchor.thread!.id : undefined
-    const include = (candidate: ImStoredMessage): boolean => {
-      if (isEphemeralSelfMessage(candidate, this.ephemeral)) return false
-      if (topicThreadId !== undefined) {
-        return candidate.thread?.id === topicThreadId || candidate.thread?.root === topicThreadId
-      }
-      return true
-    }
+    const include = (candidate: ImStoredMessage): boolean => !isEphemeralSelfMessage(candidate, this.ephemeral)
 
     const current = store.chats.get(chatKey) ?? this.chats.get(chatKey)
-    const prevSeq = topicThreadId === undefined ? current?.deliveredSeq : current?.topicCursors?.[topicThreadId]
+    const prevSeq = current?.deliveredSeq
     let latestNonSelf: ImStoredMessage | undefined
     if (message !== undefined) {
       if (prevSeq === undefined || message.seq > prevSeq) {
@@ -2043,7 +2171,7 @@ export class DispatchHost {
       `emoji="${attr(entry.emoji)}"`,
       `time="${clock(entry.time)}"`,
     ]
-    if (entry.message.thread?.id) attrs.push(`thread="${attr(entry.message.thread.id)}"`)
+    if (entry.message.chat.ref.type === 'thread') attrs.push(`thread="${attr(entry.message.chat.ref.id)}"`)
     const preview = previewText(entry.message.text)
     if (preview) attrs.push(`preview="${attr(preview)}"`)
     return `<im-reaction ${attrs.join(' ')} />`
@@ -2098,22 +2226,14 @@ export class DispatchHost {
     this.promptOverrides = store.settings.get('prompts')
     for (const [chat, record] of store.chats.entries()) {
       this.chats.set(chat, record)
-      if (record.type !== 'topic') {
-        const key = `${DISPATCHER_CHAT_PREFIX}${chat}`
-        this.routerKeys.add(key)
-        if (this.im.sessions.get(key) === undefined) {
-          await this.im.sessions.ensure(routerSpec(key, this.config, chat))
-        }
+      const key = `${DISPATCHER_CHAT_PREFIX}${chat}`
+      this.routerKeys.add(key)
+      if (this.im.sessions.get(key) === undefined) {
+        await this.im.sessions.ensure(routerSpec(key, this.config, chat))
       }
-      if (record.topicCursors !== undefined) {
-        for (const threadId of Object.keys(record.topicCursors)) {
-          const topicKey = `${DISPATCHER_TOPIC_PREFIX}${chat}:${threadId}`
-          this.routerKeys.add(topicKey)
-          if (this.im.sessions.get(topicKey) === undefined) {
-            await this.im.sessions.ensure(routerSpec(topicKey, this.config, chat, threadId))
-          }
-        }
-      }
+    }
+    for (const [sessionId, record] of store.taskChats.entries()) {
+      if (record.chats.length > 0) this.extraChats.set(sessionId, new Set(record.chats))
     }
     return { store, engine }
   }
@@ -2153,24 +2273,29 @@ export class DispatchHost {
     }
 
     if (!isDirectType(message.chat.ref.type) && this.chatInfo(chatKey)?.name === undefined) {
+      const probeKey = message.chat.ref.type === 'thread'
+        ? (this.parentChatKeyOf(chatKey) ?? chatKey)
+        : chatKey
+      const probeRef = message.chat.ref.type === 'thread' && message.chat.ref.parent !== undefined
+        ? message.chat.ref.parent
+        : message.chat.ref
       const now = this.now()
-      const last = this.chatNameProbedAt.get(chatKey)
+      const last = this.chatNameProbedAt.get(probeKey)
       if (last === undefined || now - last >= CHAT_NAME_PROBE_INTERVAL_MS) {
-        this.chatNameProbedAt.set(chatKey, now)
-        void this.probeChatName(chatKey, message.chat.ref)
+        this.chatNameProbedAt.set(probeKey, now)
+        void this.probeChatName(probeKey, probeRef, chatKey)
       }
     }
 
-    const topicThread = message.chat.ref.type === 'topic' ? message.thread?.id : undefined
-    const key = routerKeyOf(message.chat, topicThread)
+    const key = routerKeyOf(message.chat)
     this.routerKeys.add(key)
     this.lastRouterKey = key
     const existing = this.im.sessions.get(key)
     if (existing !== undefined) return existing
-    return await this.im.sessions.ensure(routerSpec(key, this.config, chatKey, topicThread))
+    return await this.im.sessions.ensure(routerSpec(key, this.config, chatKey))
   }
 
-  private async probeChatName(chatKey: string, ref: ChatRefLike): Promise<void> {
+  private async probeChatName(chatKey: string, ref: ChatRefLike, notifyKey = chatKey): Promise<void> {
     if (this.disposed) return
     let bot: ReturnType<NonNullable<DispatchIm['bot']>> | undefined
     try {
@@ -2199,17 +2324,18 @@ export class DispatchHost {
       ])
       const name = info?.name?.trim()
       if (!name || this.disposed) return
+      const targetKey = this.chats.has(chatKey) ? chatKey : notifyKey
       const changed = await this.serial(async () => {
         if (this.disposed) return false
         const { store } = await this.opened
-        const current = store.chats.get(chatKey) ?? this.chats.get(chatKey)
+        const current = store.chats.get(targetKey) ?? this.chats.get(targetKey)
         if (current === undefined || current.name === name) return false
         const next: DispatchChat = { ...current, name }
-        await store.chats.put(chatKey, next)
-        this.chats.set(chatKey, next)
+        await store.chats.put(targetKey, next)
+        this.chats.set(targetKey, next)
         return true
       })
-      if (changed && !this.disposed) this.onChatUpdated?.(chatKey)
+      if (changed && !this.disposed) this.onChatUpdated?.(targetKey)
     } catch {
       // Missing im:chat:readonly scope or transient API errors leave short chat ID fallback intact.
     } finally {
@@ -2226,22 +2352,13 @@ export class DispatchHost {
     hasMessageAnchor = true,
   ): Promise<{ content: ContentBlockLike[]; empty?: boolean; reactionIds: string[] }> {
     const chatKey = message.chat.key
-    const isTopicRouter = message.chat.ref.type === 'topic' && message.thread?.id !== undefined
-    const topicThreadId = isTopicRouter ? message.thread!.id : undefined
-
-    const include = (candidate: ImStoredMessage): boolean => {
-      if (isEphemeralSelfMessage(candidate, this.ephemeral)) return false
-      if (topicThreadId !== undefined) {
-        return candidate.thread?.id === topicThreadId || candidate.thread?.root === topicThreadId
-      }
-      return true
-    }
+    const include = (candidate: ImStoredMessage): boolean => !isEphemeralSelfMessage(candidate, this.ephemeral)
 
     const { delta, reactions, truncated, empty, taskBlock } = await this.serial(async () => {
       const pendingReactions = this.takeRouterReactions(router.key)
       const current = store.chats.get(chatKey) ?? this.chats.get(chatKey)
         ?? { source: message.chat.source, type: message.chat.ref.type, firstSeenAt: Date.now() }
-      const prevSeq = topicThreadId === undefined ? current.deliveredSeq : current.topicCursors?.[topicThreadId]
+      const prevSeq = current.deliveredSeq
       if (wakeKind === 'ambient' && pendingReactions.length === 0 && prevSeq !== undefined && message.seq <= prevSeq) {
         return { delta: [] as ImStoredMessage[], reactions: pendingReactions, truncated: false, empty: true, taskBlock: '' }
       }
@@ -2289,10 +2406,8 @@ export class DispatchHost {
       const allTasks = this.tasks.list().filter(task => (
         this.isDispatchTask(task) && this.isTaskVisibleInChat(task, chatKey)
       ))
-      const prevTasks = topicThreadId === undefined ? current.deliveredTasks : current.topicTaskCursors?.[topicThreadId]
-      const prevFloorId = (topicThreadId === undefined
-        ? current.deliveredTaskFloorId
-        : current.topicTaskFloorIds?.[topicThreadId]) ?? 0
+      const prevTasks = current.deliveredTasks
+      const prevFloorId = current.deliveredTaskFloorId ?? 0
       const formattedTasks = prevTasks === undefined
         ? this.formatTaskSnapshot(allTasks, chatKey)
         : this.formatTaskDelta(allTasks, prevTasks, prevFloorId)
@@ -2300,26 +2415,12 @@ export class DispatchHost {
 
       const anchorSeq = hasMessageAnchor ? message.seq : 0
       const nextSeq = Math.max(prevSeq ?? 0, anchorSeq, ...items.map(item => item.seq))
-      let updated: DispatchChat
-      if (topicThreadId === undefined) {
-        const { deliveredTaskFloorId: _dropFloor, ...rest } = current
-        updated = {
-          ...rest,
-          ...nextSeq > 0 ? { deliveredSeq: nextSeq } : {},
-          deliveredTasks: nextTasks,
-          ...nextFloorId > 0 ? { deliveredTaskFloorId: nextFloorId } : {},
-        }
-      } else {
-        const { topicTaskFloorIds: _dropFloors, ...rest } = current
-        const nextFloors = nextFloorId > 0
-          ? { ...current.topicTaskFloorIds, [topicThreadId]: nextFloorId }
-          : dropRecordKey(current.topicTaskFloorIds, topicThreadId)
-        updated = {
-          ...rest,
-          ...nextSeq > 0 ? { topicCursors: { ...current.topicCursors, [topicThreadId]: nextSeq } } : {},
-          topicTaskCursors: { ...current.topicTaskCursors, [topicThreadId]: nextTasks },
-          ...nextFloors === undefined ? {} : { topicTaskFloorIds: nextFloors },
-        }
+      const { deliveredTaskFloorId: _dropFloor, ...rest } = current
+      const updated: DispatchChat = {
+        ...rest,
+        ...nextSeq > 0 ? { deliveredSeq: nextSeq } : {},
+        deliveredTasks: nextTasks,
+        ...nextFloorId > 0 ? { deliveredTaskFloorId: nextFloorId } : {},
       }
       await store.chats.put(chatKey, updated)
       this.chats.set(chatKey, updated)
@@ -2328,30 +2429,38 @@ export class DispatchHost {
 
     if (empty) return { content: [], empty: true, reactionIds: [] }
 
-    const chatConfig = this.chats.get(chatKey)
-    const wakeMode = this.effectiveWakeMode(chatConfig)
-    const replyMode = this.effectiveReplyMode(chatConfig)
+    const ownConfig = this.chats.get(chatKey)
+    const parentConfig = this.parentDispatchChatOf(chatKey)
+    const wakeMode = this.effectiveWakeMode(chatKey)
+    const replyMode = this.effectiveReplyMode(chatKey)
+    const watchTopics = ownConfig?.watchTopics ?? parentConfig?.watchTopics
+    const watchNote = ownConfig?.watchNote ?? parentConfig?.watchNote
+    const replyPolicy = ownConfig?.replyPolicy ?? parentConfig?.replyPolicy
     const headerLines = [
       `<im-chat key="${attr(chatKey)}" source="${attr(message.chat.source)}" type="${attr(message.chat.ref.type)}" router="${attr(router.key)}" trigger="${wakeKind}" wake-mode="${wakeMode}" reply-mode="${replyMode}" />`,
     ]
     if (
-      (chatConfig?.watchTopics !== undefined && chatConfig.watchTopics.length > 0)
-      || chatConfig?.watchNote !== undefined
-      || chatConfig?.replyPolicy !== undefined
+      (watchTopics !== undefined && watchTopics.length > 0)
+      || watchNote !== undefined
+      || replyPolicy !== undefined
     ) {
       const cfgParts: string[] = []
-      if (chatConfig.watchTopics !== undefined && chatConfig.watchTopics.length > 0) {
-        cfgParts.push(`<watch-topics>${attr(chatConfig.watchTopics.join('、'))}</watch-topics>`)
+      if (watchTopics !== undefined && watchTopics.length > 0) {
+        cfgParts.push(`<watch-topics>${attr(watchTopics.join('、'))}</watch-topics>`)
       }
-      if (chatConfig.watchNote !== undefined) {
-        cfgParts.push(`<watch-note>${attr(chatConfig.watchNote)}</watch-note>`)
+      if (watchNote !== undefined) {
+        cfgParts.push(`<watch-note>${attr(watchNote)}</watch-note>`)
       }
-      if (chatConfig.replyPolicy !== undefined) {
-        cfgParts.push(`<reply-policy>${attr(chatConfig.replyPolicy)}</reply-policy>`)
+      if (replyPolicy !== undefined) {
+        cfgParts.push(`<reply-policy>${attr(replyPolicy)}</reply-policy>`)
       }
       headerLines.push(`<chat-config>\n  ${cfgParts.join('\n  ')}\n</chat-config>`)
     }
-    if (wakeKind === 'ambient') {
+    if (wakeKind === 'direct') {
+      headerLines.push(
+        '<direct-notice>本次为用户直接触发（trigger="direct"）。你的纯文本输出（output: none）不会发到聊天，回复必须调用 router_reply（或 send_sticker），需要查证/动手请调用 create_task / route_messages_to_task / steer_task。</direct-notice>',
+      )
+    } else if (wakeKind === 'ambient') {
       if (replyMode === 'mention_only') {
         headerLines.push(
           '<ambient-notice>这是一次未 @ 机器人的旁路监听唤醒（trigger="ambient"，当前群 replyMode="mention_only"）。本批增量消息是群里发生的全部内容（含群友之间、别的机器人、告警广播），其中 @ 别人（包括 @ 其他 bot）的消息不是在叫你，`trigger="direct"` 才是唯一判据。请检查本批未读消息是否命中本群 watch-topics / watch-note 或某任务的 wantedTopics：若命中，调用 create_task / route_messages_to_task / steer_task 处理；若未命中，不要调用任何工具，直接结束本轮保持沉默。禁止在此模式下调用 router_reply。</ambient-notice>',
@@ -2368,7 +2477,7 @@ export class DispatchHost {
     if (reactions.length > 0) {
       headerLines.push(ROUTER_REACTION_NOTICE)
     }
-    if (message.thread !== undefined) {
+    if (message.chat.ref.type === 'thread') {
       for (const task of this.findThreadTasks(message)) {
         headerLines.push(
           `<thread-context task="#${task.id}" title="${attr(task.title)}" follow-thread="${task.followThread === true}"`
@@ -2449,8 +2558,7 @@ export class DispatchHost {
     const localAll: ImTaskLike[] = []
     const crossAll: ImTaskLike[] = []
     for (const task of allTasks) {
-      const worker = this.im.sessions.get(task.session)
-      const inCurrent = task.chat === currentChatKey || worker?.bindings.some(b => b.chat === currentChatKey) === true
+      const inCurrent = this.isChatInWorkerScope(task, currentChatKey)
       if (inCurrent) {
         localAll.push(task)
       } else if (task.topicScope === 'all' || (task.wantedTopics !== undefined && task.wantedTopics.length > 0)) {
@@ -2499,103 +2607,76 @@ export class DispatchHost {
     ].join('\n')
   }
 
-  private desiredWorkerThread(message: ImStoredMessage): string | undefined {
-    if (message.thread?.id !== undefined && message.thread.id !== '') return message.thread.id
-    if (this.autoThreads(message)) {
-      const msgId = splitKey(message.key).id
-      if (msgId !== '') return msgId
-    }
-    return undefined
+  private isThreadlessPlatform(botId: string): boolean {
+    const platform = botId.split(':')[0]?.toLowerCase() ?? ''
+    return this.config.threadlessPlatforms.some(name => name.toLowerCase() === platform)
   }
 
   /**
-   * Whether a new task started on this main-timeline message is confined to a reply thread: `autoThread` is on, the
-   * chat is a group, and its platform has reply threads (not in `threadlessPlatforms`, and the bot does not deny
-   * `message.thread`).
+   * Resolve the default chat key for a new task worker:
+   * - If `bind` is already inside a Thread Chat (`ref.type === 'thread'`), reuse `bind.chat.key`.
+   * - Else if `autoThread` is enabled for a non-direct chat on a thread-capable platform, derive and persist a child
+   *   Thread Chat anchored on `bind.key` via `im.threadChat(bind.chat.key, bind.key)`.
+   * - Otherwise fall back to `bind.chat.key`.
    */
-  private autoThreads(message: ImStoredMessage): boolean {
-    if (!this.config.autoThread || isDirectType(message.chat.ref.type)) return false
-    const platform = splitKey(message.chat.key).bot.split(':')[0]?.toLowerCase() ?? ''
-    if (this.config.threadlessPlatforms.some(name => name.toLowerCase() === platform)) return false
-    try {
-      const bot = this.im.bot?.(message.chat.key)
-      if (bot?.supports?.('message.thread', { chat: message.chat.ref }) === false) return false
-    } catch { /* an unmounted bot keeps the configured answer */ }
-    return true
+  private async resolveWorkerChat(bind: ImStoredMessage): Promise<string> {
+    if (bind.chat.ref.type === 'thread') return bind.chat.key
+    if (
+      this.config.autoThread
+      && !isDirectType(bind.chat.ref.type)
+      && !this.isThreadlessPlatform(bind.chat.bot)
+      && this.im.threadChat !== undefined
+    ) {
+      const derived = await this.im.threadChat(bind.chat.key, bind.key)
+      if (derived !== undefined) return derived.key
+    }
+    return bind.chat.key
   }
 
-  /** Find tasks holding a writable thread-confined binding matching `message`'s thread/root/quote. */
+  /** Find dispatch tasks whose default chat is this Thread Chat (`task.chat === message.chat.key`). */
   private findThreadTasks(message: ImStoredMessage): ImTaskLike[] {
+    if (message.chat.ref.type !== 'thread') return []
     const matched: ImTaskLike[] = []
     for (const task of this.tasks.list()) {
       if (!this.isDispatchTask(task)) continue
-      const worker = this.im.sessions.get(task.session)
-      if (worker === undefined) continue
-      const hit = worker.bindings.some(
-        b => b.chat === message.chat.key && b.writable && matchesBindingThread(b, message),
-      )
-      if (hit) matched.push(task)
+      if (task.chat === message.chat.key) matched.push(task)
     }
     return matched
   }
 
-  private bindWorkerThread(workerSessionId: string, chat: string, threadId: string): Promise<void> {
-    const previous = this.granting.get(workerSessionId) ?? Promise.resolve()
-    const updated = previous.then(async () => {
-      const record = this.im.sessions.get(workerSessionId)
-      if (record === undefined) return
-      if (record.bindings.some(b => b.chat === chat && b.writable && b.thread === threadId)) return
-      const next = [...record.bindings, { chat, writable: true, thread: threadId }]
-      await this.im.sessions.bind(workerSessionId, next)
-    })
-    const chain = updated.then(() => {}, () => {})
-    this.granting.set(workerSessionId, chain)
-    void chain.then(() => { if (this.granting.get(workerSessionId) === chain) this.granting.delete(workerSessionId) })
-    return updated
-  }
+  /** Persist an extra routed chat for a task worker (when not isolated, not direct, and not topic-mode). */
+  private async recordExtraChat(task: ImTaskLike, chatKey: string): Promise<void> {
+    if (chatKey === task.chat) return
+    if (this.config.isolateChats) return
+    if (this.isDirectChat(task.chat) || this.isDirectChat(chatKey)) return
+    const homeChat = this.im.chat?.(task.chat)
+    if (homeChat?.ref.type === 'thread') {
+      const parentKey = this.parentChatKeyOf(homeChat.key)
+      const parentChat = parentKey !== undefined ? this.im.chat?.(parentKey) : undefined
+      if (parentChat?.ref.type === 'topic' || homeChat.ref.parent?.type === 'topic') return
+      if (parentChat?.ref.type === 'group' && chatKey === parentChat.key) return
+    }
+    const targetChat = this.im.chat?.(chatKey)
+    if (targetChat?.parent === task.chat) return
 
-  private grant(worker: string, messages: readonly ImStoredMessage[]): Promise<void> {
-    const previous = this.granting.get(worker) ?? Promise.resolve()
-    const granted = previous.then(async () => {
-      const record = this.im.sessions.get(worker)
-      if (record === undefined) return
-      const bindings = computeWritableBindings(
-        record.bindings,
-        messages,
-        msg => this.desiredWorkerThread(msg),
-        msg => this.autoThreads(msg),
-      )
-      if (bindings !== undefined) await this.im.sessions.bind(worker, bindings)
+    const existing = this.extraChats.get(task.session)
+    if (existing?.has(chatKey)) return
+    const { store } = await this.opened
+    await this.serial(async () => {
+      const set = this.extraChats.get(task.session) ?? new Set<string>()
+      if (set.has(chatKey)) return
+      set.add(chatKey)
+      this.extraChats.set(task.session, set)
+      await store.taskChats.put(task.session, { chats: [...set] })
     })
-    const chain = granted.then(() => {}, () => {})
-    this.granting.set(worker, chain)
-    void chain.then(() => { if (this.granting.get(worker) === chain) this.granting.delete(worker) })
-    return granted
-  }
-
-  private grantChatFallback(worker: string, chat: string): Promise<void> {
-    const previous = this.granting.get(worker) ?? Promise.resolve()
-    const granted = previous.then(async () => {
-      const record = this.im.sessions.get(worker)
-      if (record === undefined) return
-      if (record.bindings.some(b => b.chat === chat && b.writable)) return
-      const next = record.bindings.some(b => b.chat === chat)
-        ? record.bindings.map(b => (b.chat === chat ? { ...b, writable: true } : b))
-        : [...record.bindings, { chat, writable: true }]
-      await this.im.sessions.bind(worker, next)
-    })
-    const chain = granted.then(() => {}, () => {})
-    this.granting.set(worker, chain)
-    void chain.then(() => { if (this.granting.get(worker) === chain) this.granting.delete(worker) })
-    return granted
   }
 
   private candidates(store: DispatchStore, chat: string): Candidate[] {
     const found: Candidate[] = []
     for (const task of this.tasks.list()) {
       if (!this.isDispatchTask(task)) continue
-      const worker = this.im.sessions.get(task.session)
-      if (worker === undefined || !worker.bindings.some(binding => binding.chat === chat)) continue
+      if (this.im.sessions.get(task.session) === undefined) continue
+      if (!this.isChatInWorkerScope(task, chat)) continue
       for (const rule of this.rulesOf(store, task.id)) found.push({ rule, task })
     }
     return found
@@ -2733,34 +2814,77 @@ export class DispatchHost {
     }
   }
 
-  private chatOf(record: ImHostedRecord, token: string | undefined): string {
-    const wanted = token?.trim() ?? ''
-    if (wanted !== '') {
-      for (const chat of this.chats.keys()) {
-        if (chat === wanted || splitKey(chat).id === wanted) {
-          const bound = record.bindings.length === 0 || record.bindings.some(b => b.chat === chat)
-          if (!bound && (this.config.isolateChats || this.isDirectChat(chat))) {
-            throw new ImError('access', `This session cannot access chat ${wanted}.`)
-          }
-          return chat
-        }
-      }
-      throw new ImError('access', `No chat ${wanted} has reached dispatch; use the chat key of the arriving context.`)
+  private findKnownChat(requested: string, preferredBot: string | undefined): ImChatLike | undefined {
+    const trimmed = requested.trim()
+    if (!trimmed) return undefined
+    const exact = this.im.chat?.(trimmed)
+    if (exact !== undefined) return exact
+    if (trimmed.includes('|')) return undefined
+    if (preferredBot !== undefined) {
+      const preferred = this.im.chat?.(`${preferredBot}|${trimmed}`)
+      if (preferred !== undefined) return preferred
     }
-    const taskChat = this.tasks.of(record.sessionId)?.chat
-    if (taskChat !== undefined) return taskChat
-    const triggerChat = this.triggerOf(record.sessionId)?.chat.key
-    if (triggerChat !== undefined) return triggerChat
-    const homeChat = record.bindings.find(b => b.home === true)?.chat ?? record.bindings[0]?.chat
-    if (homeChat !== undefined && isRouterKey(record.key)) return homeChat
-    throw new ImError('capacity', 'Name the chat: this turn has no message to infer it from.')
+    let match: ImChatLike | undefined
+    for (const key of this.chats.keys()) {
+      if (splitKey(key).id !== trimmed) continue
+      const live = this.im.chat?.(key)
+      if (live === undefined) continue
+      if (match !== undefined && match.key !== live.key) return undefined
+      match = live
+    }
+    return match
+  }
+
+  private defaultResolveChatFallback(request: ImResolveChatRequestLike): Promise<ImChatLike> {
+    if (request.requested === undefined) {
+      const chatKey = request.session.chat
+      if (chatKey === undefined) {
+        return Promise.reject(new ImError('access', 'This session has no default chat.'))
+      }
+      const chat = this.im.chat?.(chatKey)
+      if (chat === undefined) {
+        return Promise.reject(new ImError('access', `Chat ${chatKey} is not admitted to IM.`))
+      }
+      return Promise.resolve(chat)
+    }
+    const preferredBot = request.session.chat === undefined ? undefined : splitKey(request.session.chat).bot
+    const candidate = this.findKnownChat(request.requested, preferredBot)
+    if (candidate === undefined) {
+      return Promise.reject(new ImError('access', `Unknown chat ${request.requested}.`))
+    }
+    const allowed = candidate.key === request.session.chat
+      || (candidate.parent !== undefined && candidate.parent === request.session.chat)
+    if (!allowed) {
+      return Promise.reject(new ImError('access', `This session may not access chat ${candidate.key}.`))
+    }
+    return Promise.resolve(candidate)
+  }
+
+  private async resolveTargetChat(
+    session: ImHostedRecord,
+    kind: ImChatAccessKindLike,
+    purpose: string,
+    requested: string | undefined,
+    trigger: ImStoredMessage | undefined,
+  ): Promise<ImChatLike> {
+    const req: ImResolveChatRequestLike = {
+      session,
+      kind,
+      purpose,
+      ...requested === undefined ? {} : { requested },
+      ...trigger === undefined ? {} : { trigger },
+    }
+    if (this.im.resolveChat !== undefined) {
+      return await this.im.resolveChat(req)
+    }
+    return await this.resolveChat(req, () => this.defaultResolveChatFallback(req))
   }
 
   private triggerOf(session: string): ImStoredMessage | undefined {
     return this.im.sessions.trigger?.(session)
   }
 
-  private lookup(chat: string, token: string): ImStoredMessage {
+  private lookup(chat: string, token: string, options: { allowThreadRoot?: boolean } = {}): ImStoredMessage {
     const trimmed = token.trim()
     const numbered = /^#(\d+)$/.exec(trimmed)
     const seq = numbered === null ? undefined : Number(numbered[1])
@@ -2769,10 +2893,21 @@ export class DispatchHost {
         ? messageKey(splitKey(trimmed).bot, splitKey(trimmed).id)
         : messageKey(splitKey(chat).bot, trimmed))
       : this.im.history.after(chat, seq - 1, 1).find(candidate => candidate.seq === seq)
-    if (message === undefined || message.chat.key !== chat) {
+    if (message === undefined) {
       throw new ImError('access', `No message ${trimmed} is stored in chat ${chat}.`)
     }
-    return message
+    if (message.chat.key === chat) return message
+    if (options.allowThreadRoot) {
+      const chatInfo = this.im.chat?.(chat)
+      const isRoot = chatInfo?.ref.type === 'thread'
+        && (
+          (chatInfo.rootMessage !== undefined && message.key === chatInfo.rootMessage)
+          || (chatInfo.parent !== undefined && message.chat.key === chatInfo.parent
+            && chatInfo.ref.rootMessageId !== undefined && splitKey(message.key).id === chatInfo.ref.rootMessageId)
+        )
+      if (isRoot) return message
+    }
+    throw new ImError('access', `No message ${trimmed} is stored in chat ${chat}.`)
   }
 
   private span(chat: string, range: { from: string; to: string }): ImStoredMessage[] {
@@ -2788,42 +2923,40 @@ export class DispatchHost {
   }
 
   private handoff(chat: string, all: readonly ImStoredMessage[]): ImStoredMessage[] {
-    if (this.config.contextMessages === 0) return [...all]
-    const byConversation = new Map<string | undefined, ImStoredMessage[]>()
+    if (all.length === 0 || this.config.contextMessages === 0) return [...all]
+    let earliest = all[0]!
+    let latest = all[0]!
     for (const message of all) {
-      const threadId = message.thread?.id
-      let group = byConversation.get(threadId)
-      if (group === undefined) {
-        group = []
-        byConversation.set(threadId, group)
-      }
-      group.push(message)
+      if (message.seq < earliest.seq) earliest = message
+      if (message.seq > latest.seq) latest = message
     }
-    const around: ImStoredMessage[] = []
-    for (const [threadId, group] of byConversation) {
-      let earliest = group[0]!
-      let latest = group[0]!
-      for (const message of group) {
-        if (message.seq < earliest.seq) earliest = message
-        if (message.seq > latest.seq) latest = message
-      }
-      const sameConversation = (message: ImStoredMessage): boolean => message.thread?.id === threadId
-      around.push(
-        ...this.im.history.before(chat, earliest.seq, this.config.contextMessages, sameConversation),
-        ...this.im.history.after(chat, latest.seq, this.config.contextMessages, sameConversation),
+    const around = [
+      ...this.im.history.before(chat, earliest.seq, this.config.contextMessages),
+      ...this.im.history.after(chat, latest.seq, this.config.contextMessages),
+    ]
+    const chatInfo = this.im.chat?.(chat) ?? all[0]?.chat
+    const isThreadRoot = (msg: ImStoredMessage): boolean =>
+      chatInfo?.ref.type === 'thread'
+      && (
+        (chatInfo.rootMessage !== undefined && msg.key === chatInfo.rootMessage)
+        || (chatInfo.parent !== undefined && msg.chat.key === chatInfo.parent
+          && chatInfo.ref.rootMessageId !== undefined && splitKey(msg.key).id === chatInfo.ref.rootMessageId)
       )
-    }
     const quoted = all
       .flatMap(message => (message.quote === undefined ? [] : [this.im.history.get(message.quote.key)]))
-      .filter((message): message is ImStoredMessage => message !== undefined && message.chat.key === chat)
+      .filter((message): message is ImStoredMessage =>
+        message !== undefined && (message.chat.key === chat || isThreadRoot(message)))
     const seen = new Set<string>()
-    const combined: ImStoredMessage[] = []
+    const parentRoots: ImStoredMessage[] = []
+    const sameChat: ImStoredMessage[] = []
     for (const message of [...quoted, ...around, ...all]) {
       if (seen.has(message.key)) continue
       seen.add(message.key)
-      combined.push(message)
+      if (message.chat.key === chat) sameChat.push(message)
+      else parentRoots.push(message)
     }
-    return combined.sort((left, right) => left.seq - right.seq)
+    sameChat.sort((left, right) => left.seq - right.seq)
+    return [...parentRoots, ...sameChat]
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {

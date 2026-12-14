@@ -23,9 +23,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
-  homeBinding, platformId,
-  type DispatchServiceLike, type ImBindingLike, type ImCardsLike, type ImChatLike, type ImCompositionLike,
-  type ImHostedRecord, type ImService, type ImStoredMessage, type ImTasksLike, type Logger, type StorageDomainLike,
+  platformId,
+  type DispatchServiceLike, type ImCardsLike, type ImChatLike, type ImCompositionLike,
+  type ImHostedRecord, type ImSendOptionsLike, type ImSendResultLike, type ImService,
+  type ImStoredMessage, type ImTasksLike, type Logger, type StorageDomainLike,
 } from './types.ts'
 import {
   createSelfNotifyDomain, selfNotifyStore,
@@ -147,6 +148,7 @@ export interface SelfNotifySendReceipt {
   readonly ok: true
   readonly status: 'confirmed' | 'partial' | 'uncertain'
   readonly chat: string
+  readonly threadChat?: string
   readonly messageId?: string
   readonly messageKey?: string
   readonly seq?: number
@@ -273,9 +275,6 @@ export class SelfNotify {
   /** Per-key serialization for `upsertSession`, so concurrent creates for one key never race. */
   private readonly upsertChains = new Map<string, Promise<unknown>>()
 
-  /** Per-session serialization for dynamic thread binding updates. */
-  private readonly bindChains = new Map<string, Promise<unknown>>()
-
   /** Handles held when this process mounts no storage domain; they last until it restarts. */
   private readonly memoryLinks = new Map<string, SelfNotifyLink>()
 
@@ -331,19 +330,19 @@ export class SelfNotify {
   }
 
   /**
-   * The default IM chat and thread of one session, for reporting in `self_notify_link`.
+   * The default IM chat and thread root id of one session, for reporting in `self_notify_link`.
    * @param sessionId - the calling session.
-   * @returns the session's home chat and thread, when hosted by IM.
+   * @returns the session's default chat (and root message id when it is a thread chat), when hosted by IM.
    */
   contextOf(sessionId: string): { chat?: string; thread?: string } {
     const im = this.deps.im?.()
     const record = im?.sessions.of?.(sessionId) ?? im?.sessions.get?.(sessionId)
-    if (record === undefined) return {}
-    const home = homeBinding(record) ?? record.bindings[0]
-    if (home === undefined) return {}
+    if (record?.chat === undefined) return {}
+    const chatInfo = im?.chat?.(record.chat)
+    const rootId = threadRootIdOf(chatInfo)
     return {
-      chat: home.chat,
-      ...home.thread === undefined ? {} : { thread: home.thread },
+      chat: record.chat,
+      ...rootId === undefined ? {} : { thread: rootId },
     }
   }
 
@@ -492,31 +491,48 @@ export class SelfNotify {
     }
 
     const ownerRecord = im.sessions.of?.(ownerSessionId) ?? im.sessions.get?.(ownerSessionId)
-    const ownerHome = ownerRecord === undefined ? undefined : (homeBinding(ownerRecord) ?? ownerRecord.bindings[0])
+    const ownerChat = ownerRecord?.chat
 
-    const resolvedChat = await this.resolveChat(im, request.chat, ownerHome?.chat)
-    if (!resolvedChat.ok) return resolvedChat
-    const writableErr = this.ensureChatWritable(im, resolvedChat.key, resolvedChat.chat)
-    if (writableErr !== undefined) return writableErr
+    let targetChatKey: string
+    let targetChatInfo: ImChatLike | undefined
+    let resolvedQuote: { ok: true; key: string; message?: ImStoredMessage } | undefined
 
-    const resolvedQuote = request.quote === undefined
-      ? undefined
-      : await this.resolveQuote(im, resolvedChat.key, request.quote)
-    if (resolvedQuote !== undefined && !resolvedQuote.ok) return resolvedQuote
-
-    let sendThread: string | true | undefined
     if (request.createThread === true) {
-      const threadSupportErr = this.ensureThreadSupported(im, resolvedChat.key, resolvedChat.chat)
+      const resolvedChat = await this.resolveChat(im, request.chat, ownerChat)
+      if (!resolvedChat.ok) return resolvedChat
+      const base = this.parentChatOf(im, resolvedChat.key, resolvedChat.chat)
+      const writableErr = this.ensureChatWritable(im, base.key, base.chat)
+      if (writableErr !== undefined) return writableErr
+      const threadSupportErr = this.ensureThreadSupported(im, base.key, base.chat)
       if (threadSupportErr !== undefined) return threadSupportErr
-      // With a quote, reply in a thread rooted at that quoted message; without one, send a top-level message on the
-      // main timeline so its returned messageId acts as the new thread root.
-      sendThread = resolvedQuote === undefined ? undefined : true
-    } else if (request.thread !== undefined) {
-      const normalized = this.normalizeThread(im, resolvedChat.key, request.thread)
-      if (!normalized.ok) return normalized
-      sendThread = normalized.thread
-    } else if (request.chat === undefined && resolvedQuote === undefined) {
-      sendThread = ownerHome?.thread
+
+      if (request.quote !== undefined) {
+        const quoted = await this.resolveQuote(im, base.key, base.chat, request.quote)
+        if (!quoted.ok) return quoted
+        resolvedQuote = quoted
+        const derived = await this.deriveThreadChat(im, base.key, base.chat, quoted.key)
+        if (!derived.ok) return derived
+        const childWritableErr = this.ensureChatWritable(im, derived.key, derived.chat)
+        if (childWritableErr !== undefined) return childWritableErr
+        targetChatKey = derived.key
+        targetChatInfo = derived.chat
+      } else {
+        // Without a quote, send a top-level message on the base chat's main timeline so its returned messageId acts as
+        // the root of the newly derived child thread chat.
+        targetChatKey = base.key
+        targetChatInfo = base.chat
+      }
+    } else {
+      const placement = await this.resolvePlacement(im, request.chat, request.thread, ownerChat)
+      if (!placement.ok) return placement
+      targetChatKey = placement.key
+      targetChatInfo = placement.chat
+
+      if (request.quote !== undefined) {
+        const quoted = await this.resolveQuote(im, targetChatKey, targetChatInfo, request.quote)
+        if (!quoted.ok) return quoted
+        resolvedQuote = quoted
+      }
     }
 
     const operationId = request.idempotencyKey === undefined
@@ -531,9 +547,9 @@ export class SelfNotify {
         im,
         card: request.card,
         ownerSessionId,
-        chat: resolvedChat.key,
+        chat: targetChatKey,
+        chatInfo: targetChatInfo,
         quoteKey: resolvedQuote?.key,
-        sendThread,
         createThread: request.createThread === true,
         operationId,
         now,
@@ -541,15 +557,10 @@ export class SelfNotify {
     }
 
     try {
-      const result = await im.send(
-        resolvedChat.key,
-        { type: 'markdown', attrs: { content: bodyText! }, children: [] },
-        {
-          ...resolvedQuote === undefined ? {} : { quote: resolvedQuote.key },
-          ...sendThread === undefined ? {} : { thread: sendThread },
-          ...operationId === undefined ? {} : { operationId },
-        },
-      )
+      const result = await this.publishMarkdown(im, targetChatKey, bodyText!, {
+        ...resolvedQuote === undefined ? {} : { quote: resolvedQuote.key },
+        ...operationId === undefined ? {} : { operationId },
+      })
       if (result.status === 'failed') {
         return {
           ok: false,
@@ -561,47 +572,27 @@ export class SelfNotify {
       const messageKey = result.message?.key ?? handleMessageKey(result.handle)
       const messageId = messageKey === undefined ? undefined : platformId(messageKey)
       const stored = result.message ?? (messageKey === undefined ? undefined : im.history?.get(messageKey))
-      const { threadId, rootMessageId } = resolveSentThread({
-        createThread: request.createThread === true,
-        quoteKey: resolvedQuote?.key,
-        sendThread,
-        messageId,
-        storedThread: stored?.thread,
-      })
+      const threadInfo = await this.sentThreadInfo(
+        im, targetChatKey, targetChatInfo, messageKey, request.createThread === true, resolvedQuote?.key,
+      )
       await this.touch(request.token, link.record, now)
       this.deps.logger.info('im-self-notify: self-notify sent message into %s (msg=%s, thread=%s)',
-        resolvedChat.key, messageId ?? '-', threadId ?? '-')
+        targetChatKey, messageId ?? '-', threadInfo.threadId ?? '-')
       return {
         ok: true,
         status: result.status,
-        chat: resolvedChat.key,
+        chat: targetChatKey,
+        ...threadInfo.threadChat === undefined ? {} : { threadChat: threadInfo.threadChat },
         ...messageId === undefined ? {} : { messageId },
         ...messageKey === undefined ? {} : { messageKey },
         ...stored?.seq === undefined ? {} : { seq: stored.seq },
-        ...threadId === undefined ? {} : { threadId },
-        ...rootMessageId === undefined ? {} : { rootMessageId },
+        ...threadInfo.threadId === undefined ? {} : { threadId: threadInfo.threadId },
+        ...threadInfo.rootMessageId === undefined ? {} : { rootMessageId: threadInfo.rootMessageId },
         ...result.error === undefined ? {} : { error: result.error },
       }
     } catch (error: unknown) {
       return translateError(error, 'send-failed', 'Failed to publish message.')
     }
-  }
-
-  /**
-   * Learn platform thread ids dynamically for managed sessions: when a session was bound to a thread root message id
-   * (`om_...`) and the platform assigns a distinct thread id (`omt_...`) on the first reply, add that thread id to the
-   * session's writable bindings so later replies and tool calls stay aligned even without `dsh-im-dispatch`.
-   * @param message - stored message emitted by `im/stored`.
-   */
-  onStored(message: ImStoredMessage): void {
-    const threadId = message.thread?.id
-    if (threadId === undefined || threadId === '') return
-    const rootId = message.thread?.root
-    const quotedId = message.quote === undefined ? undefined : platformId(message.quote.key)
-    if (rootId === undefined && quotedId === undefined) return
-    const im = this.deps.im?.()
-    if (im?.sessions.get === undefined || im.sessions.bind === undefined) return
-    void this.learnThreadForManagedSessions(im, message.chat.key, threadId, rootId, quotedId)
   }
 
   /** Close the store this instance opened, if it opened one. */
@@ -636,56 +627,42 @@ export class SelfNotify {
       const sessionKey = existing.key
       const task = tasks?.of(sessionId)
       const taskId = task?.id ?? managed.stored?.taskId
-      const currentHome = homeBinding(existing) ?? existing.bindings[0]
+      const currentChat = existing.chat
+      const currentChatInfo = currentChat === undefined ? undefined : im.chat?.(currentChat)
       const wantsMove = request.chat !== undefined || request.thread !== undefined
 
-      let targetChat = currentHome?.chat
-      let targetThread = currentHome?.thread
+      let targetChat = currentChat
+      let targetChatInfo = currentChatInfo
       let moved = false
 
       if (wantsMove) {
-        const resolvedChat = await this.resolveChat(im, request.chat, currentHome?.chat)
-        if (!resolvedChat.ok) return resolvedChat
-        const writableErr = this.ensureChatWritable(im, resolvedChat.key, resolvedChat.chat)
-        if (writableErr !== undefined) return writableErr
-        targetChat = resolvedChat.key
+        const placement = await this.resolvePlacement(im, request.chat, request.thread, currentChat)
+        if (!placement.ok) return placement
+        targetChat = placement.key
+        targetChatInfo = placement.chat
+        moved = currentChat !== targetChat
 
-        if (request.thread !== undefined) {
-          const normalized = this.normalizeThread(im, targetChat, request.thread)
-          if (!normalized.ok) return normalized
-          targetThread = normalized.thread
-        } else if (targetChat !== currentHome?.chat) {
-          // Moving to a different chat without specifying a thread places the session on that chat's main timeline.
-          targetThread = undefined
-        }
-
-        const alreadyAtTarget = currentHome !== undefined
-          && currentHome.writable === true
-          && currentHome.chat === targetChat
-          && (currentHome.thread === targetThread
-            || (targetThread !== undefined
-              && existing.bindings.some(b => b.chat === targetChat && b.writable && b.thread === targetThread)))
-        moved = !alreadyAtTarget
         if (moved) {
-          const nextBindings = buildMovedBindings(existing.bindings, targetChat, targetThread, resolvedChat.chat?.ref.type)
           try {
             if (task !== undefined && tasks?.relocate !== undefined) {
-              await tasks.relocate(sessionId, nextBindings)
-            } else if (im.sessions.bind !== undefined) {
-              await im.sessions.bind(sessionId, nextBindings)
+              await tasks.relocate(sessionId, targetChat)
+            } else if (im.sessions.setChat !== undefined) {
+              await im.sessions.setChat(sessionId, targetChat)
             } else {
               return {
                 ok: false,
                 status: 503,
                 code: 'unavailable',
-                message: 'The IM host cannot update session bindings in this deployment.',
+                message: 'The IM host cannot update session chat in this deployment.',
               }
             }
           } catch (error: unknown) {
-            return translateError(error, 'rebind-failed', 'Failed to update session bindings.')
+            return translateError(error, 'rebind-failed', 'Failed to update session chat.')
           }
         }
       }
+
+      const targetThread = threadRootIdOf(targetChatInfo)
 
       if (request.followThread !== undefined && task !== undefined && tasks?.describe !== undefined) {
         try {
@@ -737,17 +714,17 @@ export class SelfNotify {
         ? `[会话位置已更新：chat=${targetChat}${targetThread === undefined ? '（主时间线）' : `, thread=${targetThread}`}]\n\n${steerText}`
         : steerText
 
-      // If the session was moved and its IM host still carries a stale trigger from the old chat/thread, replace it
-      // with a stored anchor message of the new thread when available so `outputs.ts` renders into the new location.
+      // If the session was moved and its IM host still carries a stale trigger from the old chat, replace it with a
+      // stored anchor message of the new chat (or parent root message for a thread chat) when available.
       let replacementTrigger: ImStoredMessage | undefined
       if (targetChat !== undefined) {
         const oldTrigger = im.sessions.trigger?.(sessionId)
-        if (oldTrigger !== undefined && !triggerMatchesTarget(oldTrigger, targetChat, targetThread)) {
-          replacementTrigger = targetThread === undefined ? undefined : findThreadAnchor(im, targetChat, targetThread)
+        if (oldTrigger !== undefined && !triggerMatchesTarget(oldTrigger, targetChat, targetChatInfo)) {
+          replacementTrigger = findChatAnchor(im, targetChat, targetChatInfo)
           if (replacementTrigger === undefined) {
             this.deps.logger.warn(
-              'im-self-notify: session %s moved to %s%s while retaining a prior trigger in %s; no stored anchor message was found to replace it',
-              sessionId, targetChat, targetThread === undefined ? '' : ` (${targetThread})`, oldTrigger.chat.key,
+              'im-self-notify: session %s moved to %s while retaining a prior trigger in %s; no stored anchor message was found to replace it',
+              sessionId, targetChat, oldTrigger.chat.key,
             )
           }
         }
@@ -827,24 +804,13 @@ export class SelfNotify {
     }
 
     const mintingRecord = im.sessions.of?.(linkRecord.session) ?? im.sessions.get?.(linkRecord.session)
-    const mintingHome = mintingRecord === undefined ? undefined : (homeBinding(mintingRecord) ?? mintingRecord.bindings[0])
+    const placement = await this.resolvePlacement(im, request.chat, request.thread, mintingRecord?.chat)
+    if (!placement.ok) return placement
+    const targetChat = placement.key
+    const targetChatInfo = placement.chat
+    const targetThread = threadRootIdOf(targetChatInfo)
+    const parentChatKey = targetChatInfo?.ref.type === 'thread' ? targetChatInfo.parent : undefined
 
-    const resolvedChat = await this.resolveChat(im, request.chat, mintingHome?.chat)
-    if (!resolvedChat.ok) return resolvedChat
-    const writableErr = this.ensureChatWritable(im, resolvedChat.key, resolvedChat.chat)
-    if (writableErr !== undefined) return writableErr
-    const targetChat = resolvedChat.key
-
-    let targetThread: string | undefined
-    if (request.thread !== undefined) {
-      const normalized = this.normalizeThread(im, targetChat, request.thread)
-      if (!normalized.ok) return normalized
-      targetThread = normalized.thread
-    } else if (request.chat === undefined) {
-      targetThread = mintingHome?.thread
-    }
-
-    const bindings = buildInitialBindings(targetChat, targetThread, resolvedChat.chat?.ref.type)
     const workerSpec = this.resolveWorkerComposition(mintingRecord as ImHostedRecord | undefined)
     if (workerSpec === undefined) {
       return {
@@ -864,7 +830,7 @@ export class SelfNotify {
     let sessionKey: string
     let taskId: number | undefined
 
-    const taskOwner = tasks === undefined ? undefined : this.resolveTaskOwner(im, targetChat, mintingRecord)
+    const taskOwner = tasks === undefined ? undefined : this.resolveTaskOwner(im, targetChat, parentChatKey, mintingRecord)
     try {
       if (tasks !== undefined && taskOwner !== undefined) {
         const dispatch = this.deps.dispatch?.()
@@ -875,7 +841,7 @@ export class SelfNotify {
           brief: initialPrompt,
           worker: workerSpec.composition,
           ...workerSpec.output === undefined ? {} : { output: workerSpec.output },
-          placement: { bindings },
+          placement: { chat: targetChat },
           id: opId,
           meta: {
             ...isDispatch ? { by: 'dispatch' } : {},
@@ -898,7 +864,7 @@ export class SelfNotify {
           key: sessionKey,
           owner: 'self-notify',
           composition: workerSpec.composition,
-          bindings,
+          chat: targetChat,
           ...workerSpec.output === undefined ? {} : { output: workerSpec.output },
           ...mintingRecord === undefined ? {} : { parent: mintingRecord.sessionId },
           meta: { selfNotifyKey: key, title },
@@ -953,7 +919,50 @@ export class SelfNotify {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // Send card helper
+  // Outbound publication helpers
+
+  private async publishMarkdown(
+    im: ImService,
+    chat: string,
+    text: string,
+    options: ImSendOptionsLike,
+  ): Promise<ImSendResultLike> {
+    if (im.sendMarkdown !== undefined) {
+      return await im.sendMarkdown(chat, text, options)
+    }
+    if (im.markdown !== undefined) {
+      return await im.send(chat, im.markdown.parse(text).elements, options)
+    }
+    return await im.send(chat, [{ type: 'text', attrs: { content: text }, children: [] }], options)
+  }
+
+  private async sentThreadInfo(
+    im: ImService,
+    targetChatKey: string,
+    targetChatInfo: ImChatLike | undefined,
+    messageKey: string | undefined,
+    createThread: boolean,
+    quoteKey: string | undefined,
+  ): Promise<{ threadChat?: string; threadId?: string; rootMessageId?: string }> {
+    if (targetChatInfo?.ref.type === 'thread') {
+      const rootId = threadRootIdOf(targetChatInfo) ?? (quoteKey === undefined ? undefined : platformId(quoteKey))
+      return {
+        threadChat: targetChatKey,
+        ...rootId === undefined ? {} : { threadId: rootId, rootMessageId: rootId },
+      }
+    }
+    if (createThread && messageKey !== undefined) {
+      const messageId = platformId(messageKey)
+      const child = await im.threadChat?.(targetChatKey, messageKey).catch(() => undefined)
+      const rootId = threadRootIdOf(child) ?? messageId
+      return {
+        ...child === undefined ? {} : { threadChat: child.key },
+        threadId: rootId,
+        rootMessageId: rootId,
+      }
+    }
+    return {}
+  }
 
   private async sendCardMessage(input: {
     readonly token: string
@@ -962,8 +971,8 @@ export class SelfNotify {
     readonly card: SelfNotifyCardPayload
     readonly ownerSessionId: string
     readonly chat: string
+    readonly chatInfo?: ImChatLike
     readonly quoteKey?: string
-    readonly sendThread?: string | true
     readonly createThread: boolean
     readonly operationId?: string
     readonly now: number
@@ -994,10 +1003,8 @@ export class SelfNotify {
           session: input.ownerSessionId,
           chat: input.chat,
           ...input.quoteKey === undefined ? {} : { quote: input.quoteKey },
-          ...input.sendThread === undefined ? {} : { thread: input.sendThread },
           ...input.operationId === undefined ? {} : { operationId: input.operationId },
           ...input.card.requester === undefined ? {} : { requester: { ...input.card.requester } },
-          grant: false,
           ...input.card.typecheck === undefined ? {} : { typecheck: input.card.typecheck },
         })
       } else {
@@ -1015,10 +1022,8 @@ export class SelfNotify {
           session: input.ownerSessionId,
           chat: input.chat,
           ...input.quoteKey === undefined ? {} : { quote: input.quoteKey },
-          ...input.sendThread === undefined ? {} : { thread: input.sendThread },
           ...input.operationId === undefined ? {} : { operationId: input.operationId },
           ...input.card.requester === undefined ? {} : { requester: { ...input.card.requester } },
-          grant: false,
           typecheck: input.card.typecheck ?? true,
           rehearse: true,
           useSessionFiles: true,
@@ -1036,27 +1041,23 @@ export class SelfNotify {
       const messageKey = published.message
       const messageId = messageKey === undefined ? undefined : platformId(messageKey)
       const stored = messageKey === undefined ? undefined : input.im.history?.get(messageKey)
-      const { threadId, rootMessageId } = resolveSentThread({
-        createThread: input.createThread,
-        quoteKey: input.quoteKey,
-        sendThread: input.sendThread,
-        messageId,
-        storedThread: stored?.thread,
-        publishedThread: published.thread,
-      })
+      const threadInfo = await this.sentThreadInfo(
+        input.im, input.chat, input.chatInfo, messageKey, input.createThread, input.quoteKey,
+      )
       const seq = stored?.seq ?? published.seq
       await this.touch(input.token, input.linkRecord, input.now)
       this.deps.logger.info('im-self-notify: self-notify sent card %s into %s (msg=%s, thread=%s)',
-        published.id, input.chat, messageId ?? '-', threadId ?? '-')
+        published.id, input.chat, messageId ?? '-', threadInfo.threadId ?? '-')
       return {
         ok: true,
         status: published.status,
         chat: input.chat,
+        ...threadInfo.threadChat === undefined ? {} : { threadChat: threadInfo.threadChat },
         ...messageId === undefined ? {} : { messageId },
         ...messageKey === undefined ? {} : { messageKey },
         ...seq === undefined ? {} : { seq },
-        ...threadId === undefined ? {} : { threadId },
-        ...rootMessageId === undefined ? {} : { rootMessageId },
+        ...threadInfo.threadId === undefined ? {} : { threadId: threadInfo.threadId },
+        ...threadInfo.rootMessageId === undefined ? {} : { rootMessageId: threadInfo.rootMessageId },
         cardId: published.id,
         ...published.error === undefined ? {} : { error: published.error },
       }
@@ -1065,41 +1066,6 @@ export class SelfNotify {
         return { ok: false, status: 400, code: 'card', message: reason(error) }
       }
       return translateError(error, 'send-failed', 'Failed to publish IM card.')
-    }
-  }
-
-  // ---------------------------------------------------------------------------------------------------------------
-  // Dynamic thread learning
-
-  private async learnThreadForManagedSessions(
-    im: ImService,
-    chat: string,
-    threadId: string,
-    rootId: string | undefined,
-    quotedId: string | undefined,
-  ): Promise<void> {
-    const entries = await this.listSessions()
-    if (entries.length === 0) return
-    for (const [, entry] of entries) {
-      const record = im.sessions.get?.(entry.sessionId)
-      if (record === undefined) continue
-      const chatBindings = record.bindings.filter(b => b.chat === chat && b.writable && b.thread !== undefined)
-      if (chatBindings.length === 0) continue
-      if (chatBindings.some(b => b.thread === threadId)) continue
-      const matchesRoot = (rootId !== undefined && chatBindings.some(b => b.thread === rootId))
-        || (quotedId !== undefined && chatBindings.some(b => b.thread === quotedId))
-      if (!matchesRoot) continue
-      try {
-        await this.serial(this.bindChains, entry.sessionId, async () => {
-          const latest = im.sessions.get?.(entry.sessionId)
-          if (latest === undefined) return
-          if (latest.bindings.some(b => b.chat === chat && b.writable && b.thread === threadId)) return
-          await im.sessions.bind?.(entry.sessionId, [...latest.bindings, { chat, writable: true, thread: threadId }])
-        })
-      } catch (error: unknown) {
-        this.deps.logger.warn('im-self-notify: self-notify failed dynamic thread bind %s -> %s: %s',
-          entry.sessionId, threadId, reason(error))
-      }
     }
   }
 
@@ -1136,6 +1102,56 @@ export class SelfNotify {
     return undefined
   }
 
+  private async resolvePlacement(
+    im: ImService,
+    rawChat: string | undefined,
+    rawThread: string | null | undefined,
+    fallbackChat: string | undefined,
+  ): Promise<{ ok: true; key: string; chat?: ImChatLike } | SelfNotifyRefusal> {
+    const resolved = await this.resolveChat(im, rawChat, fallbackChat)
+    if (!resolved.ok) return resolved
+    const writableErr = this.ensureChatWritable(im, resolved.key, resolved.chat)
+    if (writableErr !== undefined) return writableErr
+
+    if (rawThread === undefined) {
+      return resolved
+    }
+
+    const base = this.parentChatOf(im, resolved.key, resolved.chat)
+    if (base.key !== resolved.key) {
+      const baseWritableErr = this.ensureChatWritable(im, base.key, base.chat)
+      if (baseWritableErr !== undefined) return baseWritableErr
+    }
+
+    if (rawThread === null || rawThread.trim() === '') {
+      return { ok: true, key: base.key, ...base.chat === undefined ? {} : { chat: base.chat } }
+    }
+
+    const derived = await this.resolveThreadTarget(im, base.key, base.chat, rawThread)
+    if (!derived.ok) return derived
+    const childWritableErr = this.ensureChatWritable(im, derived.key, derived.chat)
+    if (childWritableErr !== undefined) return childWritableErr
+    return derived
+  }
+
+  private parentChatOf(
+    im: ImService,
+    chatKey: string,
+    chatInfo?: ImChatLike,
+  ): { key: string; chat?: ImChatLike } {
+    const info = chatInfo ?? im.chat?.(chatKey)
+    if (info?.ref.type === 'thread') {
+      const botId = info.bot ?? splitKey(chatKey).bot
+      const parentKey = info.parent
+        ?? (info.ref.parent !== undefined && botId !== '' ? `${botId}|${info.ref.parent.id}` : undefined)
+      if (parentKey !== undefined) {
+        const parentChat = im.chat?.(parentKey)
+        return { key: parentKey, ...parentChat === undefined ? {} : { chat: parentChat } }
+      }
+    }
+    return { key: chatKey, ...info === undefined ? {} : { chat: info } }
+  }
+
   private async resolveChat(
     im: ImService,
     token: string | undefined,
@@ -1147,7 +1163,7 @@ export class SelfNotify {
           ok: false,
           status: 400,
           code: 'no-chat',
-          message: 'Specify `chat`: the session has no default IM chat binding.',
+          message: 'Specify `chat`: the session has no default IM chat.',
         }
       }
       const chat = im.chat?.(fallbackChat)
@@ -1189,8 +1205,8 @@ export class SelfNotify {
       if (bot.id) tryCandidate(`${bot.id}|${wanted}`)
     }
     for (const session of im.sessions.list?.() ?? []) {
-      for (const binding of session.bindings) {
-        if (splitKey(binding.chat).id === wanted) tryCandidate(binding.chat)
+      if (session.chat !== undefined && splitKey(session.chat).id === wanted) {
+        tryCandidate(session.chat)
       }
     }
     const dispatchChats = await this.deps.dispatch?.()?.chats?.().catch(() => undefined)
@@ -1244,30 +1260,59 @@ export class SelfNotify {
     return { ok: true, key, ...info === undefined ? {} : { chat: info } }
   }
 
+  private matchingSource(
+    sources: readonly { id: string; bot?: string; chats?: readonly string[]; writable?: boolean }[] | undefined,
+    botId: string,
+    chatId: string,
+    parentChatId?: string,
+  ): { id: string; bot?: string; chats?: readonly string[]; writable?: boolean } | undefined {
+    if (sources === undefined || sources.length === 0) return undefined
+    return sources.find((source) => {
+      if (source.bot === undefined) return false
+      if (source.bot !== '*' && source.bot !== botId) return false
+      if (source.chats === undefined || source.chats.length === 0) return true
+      if (source.chats.includes(chatId)) return true
+      return parentChatId !== undefined && source.chats.includes(parentChatId)
+    })
+  }
+
   private admittingSourceFor(
     im: ImService,
     botId: string,
     chatId: string,
+    parentChatId?: string,
   ): { id: string; bot?: string; chats?: readonly string[]; writable?: boolean } | undefined {
     const status = im.status?.()
     if (status === undefined) return undefined
     const mounted = status.bots?.some(bot => bot.id === botId) ?? false
     if (!mounted) return undefined
-    return status.sources?.find((source) => {
-      if (source.bot === undefined) return false
-      if (source.bot !== '*' && source.bot !== botId) return false
-      return source.chats === undefined || source.chats.length === 0 || source.chats.includes(chatId)
-    })
+    return this.matchingSource(status.sources, botId, chatId, parentChatId)
   }
 
   /**
-   * Hydrate a chat that `config.sources` already admits (for instance a newly joined group that has not received its
-   * first inbound message yet) into `im.store` so outbound sends and session upserts succeed immediately.
+   * Hydrate a chat that active sources already admit (for instance a newly joined group that has not received its
+   * first inbound message yet, or a deterministic child thread chat under an admitted parent) into `im.store`.
    */
   private async admitChatIfAllowed(im: ImService, chatKey: string): Promise<ImChatLike | undefined> {
-    if (im.store?.touchChat === undefined) return undefined
     const { bot: botId, id: chatId } = splitKey(chatKey)
     if (botId === '' || chatId === '') return undefined
+
+    // Deterministic child thread chat key (`bot|parentId#rootId`) whose parent is already admitted.
+    const hash = chatId.indexOf('#')
+    if (hash > 0 && hash < chatId.length - 1 && im.threadChat !== undefined) {
+      const parentKey = `${botId}|${chatId.slice(0, hash)}`
+      const rootId = chatId.slice(hash + 1)
+      if (im.chat?.(parentKey) !== undefined) {
+        try {
+          const derived = await im.threadChat(parentKey, rootId)
+          if (derived !== undefined && derived.key === chatKey) return derived
+        } catch {
+          // Fall through to standard chat admission below.
+        }
+      }
+    }
+
+    if (im.store?.touchChat === undefined) return undefined
     const source = this.admittingSourceFor(im, botId, chatId)
     if (source === undefined) return undefined
     const type = chatId.startsWith('ou_') || chatId.startsWith('on_') ? 'direct' : 'group'
@@ -1287,15 +1332,28 @@ export class SelfNotify {
   }
 
   private ensureChatWritable(im: ImService, chatKey: string, chatInfo: ImChatLike | undefined): SelfNotifyRefusal | undefined {
-    const sourceId = chatInfo?.source
-    if (sourceId === undefined) return undefined
-    const source = im.status?.().sources?.find(candidate => candidate.id === sourceId)
-    if (source !== undefined && source.writable === false) {
+    const sources = im.status?.().sources
+    if (sources === undefined) return undefined
+    const parsed = splitKey(chatKey)
+    const botId = chatInfo?.bot ?? parsed.bot
+    const chatId = chatInfo?.ref.id ?? parsed.id
+    const parentChatId = chatInfo?.ref.parent?.id
+      ?? (chatInfo?.parent === undefined ? undefined : splitKey(chatInfo.parent).id)
+    const active = this.matchingSource(sources, botId, chatId, parentChatId)
+    if (active === undefined) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'chat-not-admitted',
+        message: `Chat "${chatKey}" is not admitted by any active source.`,
+      }
+    }
+    if (active.writable === false) {
       return {
         ok: false,
         status: 403,
         code: 'chat-read-only',
-        message: `Chat "${chatKey}" is admitted under read-only source "${sourceId}" and cannot be published into.`,
+        message: `Chat "${chatKey}" is admitted under read-only source "${active.id}" and cannot be published into.`,
       }
     }
     return undefined
@@ -1314,7 +1372,23 @@ export class SelfNotify {
     if (chatInfo !== undefined) {
       try {
         const bot = im.bot(chatKey)
-        if (bot?.supports?.('message.thread', { chat: chatInfo.ref }) === false) {
+        if (bot?.threadChat !== undefined) {
+          if (bot.threadChat(chatInfo.ref, '__probe__') === undefined) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'unsupported-thread',
+              message: `The platform bot for chat "${chatKey}" does not support threads.`,
+            }
+          }
+        } else if (bot?.supports?.('message.thread', { chat: chatInfo.ref }) === false) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'unsupported-thread',
+            message: `The platform bot for chat "${chatKey}" does not support threads.`,
+          }
+        } else if (bot !== undefined && bot.threadChat === undefined && bot.supports === undefined) {
           return {
             ok: false,
             status: 400,
@@ -1329,26 +1403,72 @@ export class SelfNotify {
     return undefined
   }
 
-  private normalizeThread(
+  private async deriveThreadChat(
     im: ImService,
-    chatKey: string,
-    raw: string | null,
-  ): { ok: true; thread: string | undefined } | SelfNotifyRefusal {
-    if (raw === null) return { ok: true, thread: undefined }
+    parentKey: string,
+    parentChat: ImChatLike | undefined,
+    rootMessage: string,
+  ): Promise<{ ok: true; key: string; chat: ImChatLike } | SelfNotifyRefusal> {
+    const threadSupportErr = this.ensureThreadSupported(im, parentKey, parentChat)
+    if (threadSupportErr !== undefined) return threadSupportErr
+    if (im.threadChat === undefined) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'unsupported-thread',
+        message: 'The mounted IM host does not support thread chats.',
+      }
+    }
+    try {
+      const child = await im.threadChat(parentKey, rootMessage)
+      if (child === undefined) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'unsupported-thread',
+          message: `Chat "${parentKey}" does not support threads.`,
+        }
+      }
+      return { ok: true, key: child.key, chat: child }
+    } catch (error: unknown) {
+      return translateError(error, 'bad-thread', `Could not derive thread chat under "${parentKey}".`)
+    }
+  }
+
+  private async resolveThreadTarget(
+    im: ImService,
+    parentKey: string,
+    parentChat: ImChatLike | undefined,
+    raw: string,
+  ): Promise<{ ok: true; key: string; chat: ImChatLike } | SelfNotifyRefusal> {
     const trimmed = raw.trim()
-    if (trimmed === '') return { ok: true, thread: undefined }
+    const chatBot = splitKey(parentKey).bot
     const seqMatch = /^#(\d+)$/.exec(trimmed)
     if (seqMatch !== null) {
       const seq = Number(seqMatch[1])
-      const found = im.history?.after(chatKey, seq - 1, 1).find(candidate => candidate.seq === seq)
+      const found = im.history?.after(parentKey, seq - 1, 1).find(candidate => candidate.seq === seq)
       if (found === undefined) {
-        return { ok: false, status: 404, code: 'unknown-message', message: `Chat "${chatKey}" holds no message "${trimmed}".` }
+        return { ok: false, status: 404, code: 'unknown-message', message: `Chat "${parentKey}" holds no message "${trimmed}".` }
       }
-      return { ok: true, thread: found.thread?.id ?? platformId(found.key) }
+      const rootId = found.chat.ref?.rootMessageId
+        ?? (found.chat.rootMessage === undefined ? platformId(found.key) : platformId(found.chat.rootMessage))
+      return await this.deriveThreadChat(im, parentKey, parentChat, rootId)
     }
+
     if (trimmed.includes('|')) {
+      const knownThread = im.chat?.(trimmed)
+      if (knownThread?.ref.type === 'thread') {
+        if (knownThread.parent !== undefined && knownThread.parent !== parentKey) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'bad-thread',
+            message: `Thread chat "${trimmed}" belongs to parent "${knownThread.parent}", not "${parentKey}".`,
+          }
+        }
+        return { ok: true, key: knownThread.key, chat: knownThread }
+      }
       const { bot, id } = splitKey(trimmed)
-      const chatBot = splitKey(chatKey).bot
       if (chatBot !== '' && bot !== chatBot) {
         return {
           ok: false,
@@ -1360,14 +1480,31 @@ export class SelfNotify {
       if (id === '') {
         return { ok: false, status: 400, code: 'bad-thread', message: `Thread reference "${trimmed}" carries no id.` }
       }
-      return { ok: true, thread: id }
+      return await this.deriveThreadChat(im, parentKey, parentChat, id)
     }
-    return { ok: true, thread: trimmed }
+
+    if (chatBot !== '') {
+      const knownBareThread = im.chat?.(`${chatBot}|${trimmed}`)
+      if (knownBareThread?.ref.type === 'thread') {
+        if (knownBareThread.parent !== undefined && knownBareThread.parent !== parentKey) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'bad-thread',
+            message: `Thread chat "${trimmed}" belongs to parent "${knownBareThread.parent}", not "${parentKey}".`,
+          }
+        }
+        return { ok: true, key: knownBareThread.key, chat: knownBareThread }
+      }
+    }
+
+    return await this.deriveThreadChat(im, parentKey, parentChat, trimmed)
   }
 
   private async resolveQuote(
     im: ImService,
     chatKey: string,
+    chatInfo: ImChatLike | undefined,
     raw: string,
   ): Promise<{ ok: true; key: string; message?: ImStoredMessage } | SelfNotifyRefusal> {
     const trimmed = raw.trim()
@@ -1405,7 +1542,13 @@ export class SelfNotify {
 
     const stored = im.history?.get(key)
     if (stored !== undefined) {
-      if (stored.chat.key !== chatKey) {
+      const isSameChat = stored.chat.key === chatKey
+      const isParentRoot = chatInfo?.ref.type === 'thread'
+        && chatInfo.parent !== undefined
+        && stored.chat.key === chatInfo.parent
+        && (stored.key === chatInfo.rootMessage
+          || (chatInfo.ref.rootMessageId !== undefined && platformId(stored.key) === chatInfo.ref.rootMessageId))
+      if (!isSameChat && !isParentRoot) {
         return {
           ok: false,
           status: 400,
@@ -1461,10 +1604,15 @@ export class SelfNotify {
   private resolveTaskOwner(
     im: ImService,
     targetChat: string,
+    parentChat: string | undefined,
     mintingRecord: { sessionId: string; parent?: string } | undefined,
   ): string | undefined {
-    const chatRouter = im.sessions.get?.(`dispatch:chat:${targetChat}`)
-    if (chatRouter !== undefined) return chatRouter.sessionId
+    const directRouter = im.sessions.get?.(`dispatch:chat:${targetChat}`)
+    if (directRouter !== undefined) return directRouter.sessionId
+    if (parentChat !== undefined) {
+      const parentRouter = im.sessions.get?.(`dispatch:chat:${parentChat}`)
+      if (parentRouter !== undefined) return parentRouter.sessionId
+    }
     if (mintingRecord?.parent !== undefined) {
       const parent = im.sessions.get?.(mintingRecord.parent)
       if (parent !== undefined) return parent.sessionId
@@ -1602,12 +1750,6 @@ export class SelfNotify {
     await sessions.put(key, record)
   }
 
-  /** Snapshot of all managed session mappings. */
-  private async listSessions(): Promise<[string, SelfNotifySession][]> {
-    const sessions = await this.sessionTable()
-    return sessions === undefined ? [...this.memorySessions.entries()] : [...sessions.entries()]
-  }
-
   /** Drop the handles created longest ago once the store exceeds its bound. */
   private async pruneLinks(links: SelfNotifyLinks): Promise<void> {
     if (links.size <= MAX_LINKS) return
@@ -1623,99 +1765,44 @@ export class SelfNotify {
   }
 }
 
-/** Build initial IM bindings for a newly created session. */
-function buildInitialBindings(chat: string, thread: string | undefined, chatType: string | undefined): ImBindingLike[] {
-  const bindings: ImBindingLike[] = []
-  if (thread !== undefined && chatType !== 'topic') {
-    bindings.push({ chat, writable: false })
-  }
-  bindings.push({
-    chat,
-    writable: true,
-    home: true,
-    ...thread === undefined ? {} : { thread },
-  })
-  return bindings
+/** Extract the root message id anchoring a thread chat, or `undefined` for non-thread chats. */
+function threadRootIdOf(chatInfo: ImChatLike | undefined): string | undefined {
+  if (chatInfo?.ref.type !== 'thread') return undefined
+  if (chatInfo.ref.rootMessageId) return chatInfo.ref.rootMessageId
+  if (chatInfo.rootMessage !== undefined) return platformId(chatInfo.rootMessage)
+  return undefined
 }
 
-/**
- * Compute replacement bindings when transferring an existing session to `(targetChat, targetThread)`:
- * prior chats stay readable (read-only), while the sole writable `home` binding moves to the new target.
- */
-function buildMovedBindings(
-  existing: readonly ImBindingLike[],
-  targetChat: string,
-  targetThread: string | undefined,
-  chatType: string | undefined,
-): ImBindingLike[] {
-  const priorReadChats = new Set<string>()
-  for (const binding of existing) {
-    if (binding.chat !== targetChat) priorReadChats.add(binding.chat)
-  }
-  return [
-    ...[...priorReadChats].map(chat => ({ chat, writable: false })),
-    ...buildInitialBindings(targetChat, targetThread, chatType),
-  ]
-}
-
-/** Whether an existing turn trigger already belongs to `(targetChat, targetThread)`. */
+/** Whether an existing turn trigger already belongs to `targetChat` (or is its parent root message). */
 function triggerMatchesTarget(
-  trigger: { chat: { key: string }; key: string; thread?: { id: string; root?: string } },
+  trigger: { chat: { key: string }; key: string },
   targetChat: string,
-  targetThread: string | undefined,
+  targetChatInfo: ImChatLike | undefined,
 ): boolean {
-  if (trigger.chat.key !== targetChat) return false
-  if (targetThread === undefined) return trigger.thread === undefined
-  return trigger.thread?.id === targetThread
-    || trigger.thread?.root === targetThread
-    || platformId(trigger.key) === targetThread
+  if (trigger.chat.key === targetChat) return true
+  if (targetChatInfo?.ref.type === 'thread' && targetChatInfo.parent !== undefined && trigger.chat.key === targetChatInfo.parent) {
+    if (targetChatInfo.rootMessage !== undefined && trigger.key === targetChatInfo.rootMessage) return true
+    if (targetChatInfo.ref.rootMessageId !== undefined && platformId(trigger.key) === targetChatInfo.ref.rootMessageId) return true
+  }
+  return false
 }
 
-/** Find a stored message in `chat` anchoring `thread`, to replace a stale trigger on session transfer. */
-function findThreadAnchor(im: ImService, chat: string, thread: string): ImStoredMessage | undefined {
-  const bot = splitKey(chat).bot
-  const directKey = bot === '' ? thread : `${bot}|${thread}`
-  const direct = im.history?.get(directKey)
-  if (direct !== undefined && direct.chat.key === chat) return direct
-  return im.history?.before(
-    chat,
-    Number.MAX_SAFE_INTEGER,
-    1,
-    candidate => candidate.thread?.id === thread || candidate.thread?.root === thread,
-  )[0]
-}
-
-/** Compute the user-facing `threadId` and `rootMessageId` of one sent message. */
-function resolveSentThread(input: {
-  readonly createThread: boolean
-  readonly quoteKey?: string
-  readonly sendThread?: string | true
-  readonly messageId?: string
-  readonly storedThread?: { readonly id: string; readonly root?: string }
-  readonly publishedThread?: string
-}): { threadId?: string; rootMessageId?: string } {
-  const actualThread = input.storedThread?.id ?? input.publishedThread
-  if (input.createThread) {
-    if (input.quoteKey !== undefined) {
-      const quoteId = platformId(input.quoteKey)
-      return {
-        threadId: actualThread ?? quoteId,
-        rootMessageId: input.storedThread?.root ?? quoteId,
+/** Find a stored message anchoring `targetChat` (or a thread chat's parent root message) to replace a stale trigger. */
+function findChatAnchor(im: ImService, targetChat: string, targetChatInfo: ImChatLike | undefined): ImStoredMessage | undefined {
+  const latestInChat = im.history?.before(targetChat, Number.MAX_SAFE_INTEGER, 1)[0]
+  if (latestInChat !== undefined) return latestInChat
+  if (targetChatInfo?.ref.type === 'thread') {
+    const bot = splitKey(targetChat).bot
+    const rootKey = targetChatInfo.rootMessage
+      ?? (targetChatInfo.ref.rootMessageId !== undefined && bot !== '' ? `${bot}|${targetChatInfo.ref.rootMessageId}` : undefined)
+    if (rootKey !== undefined) {
+      const root = im.history?.get(rootKey)
+      if (root !== undefined && (targetChatInfo.parent === undefined || root.chat.key === targetChatInfo.parent)) {
+        return root
       }
     }
-    return {
-      ...actualThread !== undefined || input.messageId !== undefined ? { threadId: actualThread ?? input.messageId } : {},
-      ...input.storedThread?.root !== undefined || input.messageId !== undefined
-        ? { rootMessageId: input.storedThread?.root ?? input.messageId }
-        : {},
-    }
   }
-  const threadId = actualThread ?? (typeof input.sendThread === 'string' ? input.sendThread : undefined)
-  const rootMessageId = input.storedThread?.root
-  return {
-    ...threadId === undefined ? {} : { threadId },
-    ...rootMessageId === undefined ? {} : { rootMessageId },
-  }
+  return undefined
 }
 
 /** Validate a `card` payload object before calling `imCards`. */

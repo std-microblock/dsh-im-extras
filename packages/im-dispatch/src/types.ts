@@ -8,10 +8,11 @@
  * installed into.
  *
  * The shapes mirror the v4 IM contracts: `ImChat`, `ImMessage`,
- * `ImSessionRecord`, `ImBinding`, `ImActivity`, `ImSendResult` of
- * `@deepseek-ai/dsh-im` (§10.2–§10.6), and `Bot` / `MessageRef` of
+ * `ImSessionRecord`, `ImActivity`, `ImSendResult`, `ImResolveChatRequest` of
+ * `@deepseek-ai/dsh-im`, and `Bot` / `MessageRef` of
  * `@deepseek-ai/cordis-plugin-im-core`. The dispatch strategy additionally reads
- * the wider `ImApi` (sessions, history, format, the `im/message` waterfall),
+ * the wider `ImApi` (sessions, history, format, `threadChat`, `resolveChat`,
+ * `sendMarkdown`, the `im/message` and `im/resolve-chat` waterfalls),
  * `ImTasks` of `@deepseek-ai/dsh-im-session-tasks`, the domain facility of
  * `@deepseek-ai/dsh-storage-domain`, the tool registry of `@deepseek-ai/dsh-tools`
  * and the prompt assembler of `@deepseek-ai/dsh-system-prompt`.
@@ -30,6 +31,11 @@ export interface Logger {
 export interface ChatRefLike {
   id: string
   type: string
+  name?: string
+  /** Parent chat when `type === 'thread'`. */
+  parent?: ChatRefLike
+  /** Platform id of the root message in the parent chat anchoring this thread, when `type === 'thread'`. */
+  rootMessageId?: string
 }
 
 /** Platform message identity (`MessageRef`): a message of one chat. */
@@ -41,12 +47,16 @@ export interface MessageRefLike {
 /** One chat of the IM plane (`ImChat`), keyed globally as `${botId}|${chatId}`. */
 export interface ImChatLike {
   /** Global chat key. */
-  key: string
+  readonly key: string
   /** Bot id owning the chat, e.g. `lark:app-id`. */
-  bot: string
-  ref: ChatRefLike
+  readonly bot: string
+  readonly ref: ChatRefLike
+  /** Parent chat key when `ref.type === 'thread'`. */
+  readonly parent?: string
+  /** Root message key in the parent chat when `ref.type === 'thread'`. */
+  readonly rootMessage?: string
   /** Id of the admission source that admitted the chat. */
-  source: string
+  readonly source: string
 }
 
 /** One message the IM plane stored (`ImMessage`), as far as this plugin reads it. */
@@ -56,32 +66,19 @@ export interface ImMessageLike {
   /** Per-chat sequence number assigned at store time. */
   seq: number
   chat: ImChatLike
-  /** Platform thread the message belongs to, when it has one. */
-  thread?: { id: string; root?: string }
   sender: { id: string; name?: string; self: boolean }
-}
-
-/** One chat a hosted session may use (`ImBinding`). */
-export interface ImBindingLike {
-  /** Global chat key. */
-  chat: string
-  /** The session may publish into the chat. */
-  writable: boolean
-  /** The chat output renderers and tools without an explicit chat use. */
-  home?: boolean
-  /** Platform thread the session is confined to (task topics). */
-  thread?: string
 }
 
 /** One hosted session (`ImSessionRecord`), as far as this plugin reads it. */
 export interface ImSessionRecordLike {
   /** `im-<sha256(key#generation)[0..32]>`: the session id a page URL carries. */
   sessionId: string
-  /** Owner-defined stable key (`dispatch:main`, `task:<id>`, …). */
+  /** Owner-defined stable key (`dispatch:chat:<chatKey>`, `task:<id>`, …). */
   key: string
-  /** Owning plugin name (`dispatch`, `conversation`, `task`, …). */
+  /** Owning plugin name (`dispatch`, `conversation`, `session-tasks`, …). */
   owner: string
-  bindings: readonly ImBindingLike[]
+  /** Default target chat of this hosted session. */
+  chat?: string
   /** Parent session id, when the record was opened for a task or a one-shot. */
   parent?: string
   /** Output renderer id the session publishes through; `none` when unset. */
@@ -119,15 +116,25 @@ export interface ImSendResultLike {
 
 /** Options of one publication (`ImSendOptions`), as far as this plugin sets them. */
 export interface ImSendOptionsLike {
-  /** The hosted session the publication is attributed to; also its grants check. */
+  /** Message attribution (stored on receipt, `sessionOf`, and interaction routing); never enforces session bindings. */
   session?: string
   /** Message the publication answers: a reply envelope, and its adapter referrer. */
   quote?: string
-  /** Platform thread to publish in; `true` = the thread of the quote. */
-  thread?: string | true
   /** Durable receipt key: a repeated publication of one operation publishes once. */
   operationId?: string
   signal?: AbortSignal
+}
+
+/** Kind of access a session asks for when resolving a target chat (`ImChatAccessKind`). */
+export type ImChatAccessKindLike = 'read' | 'write' | 'output'
+
+/** Input of `ctx.im.resolveChat` and the `im/resolve-chat` waterfall (`ImResolveChatRequest`). */
+export interface ImResolveChatRequestLike {
+  readonly session: ImHostedRecord
+  readonly kind: ImChatAccessKindLike
+  readonly purpose: string
+  readonly requested?: string
+  readonly trigger?: ImStoredMessage
 }
 
 /** The slice of `ImSessions` this plugin reads. */
@@ -163,24 +170,26 @@ export interface BotLike {
   /**
    * Whether one operation is supported in one chat.
    * @param key - capability key, e.g. `message.delete`.
-   * @param target - the chat (and thread) the operation happens in.
+   * @param target - the chat the operation happens in.
    * @returns whether the capability is supported there.
    */
-  supports?(key: string, target?: { chat: ChatRefLike; thread?: string }): boolean
+  supports?(key: string, target?: { chat: ChatRefLike }): boolean
 }
 
 /** The IM service (`ctx.im`), as this plugin uses it. */
 export interface ImService {
   /**
-   * Publish one fragment into an admitted chat (§10.5): the only way this plugin
-   * writes to a platform, so grants, receipts and the reply envelope are the
-   * host's own.
+   * Publish one fragment into an admitted chat: the host handles receipts, `im/publish` and reply envelopes.
    * @param chat - global chat key.
    * @param content - v4 elements (a fragment; the host wraps it in `<message>`).
-   * @param options - session attribution, reply quote, thread and receipt key.
+   * @param options - session attribution, reply quote and receipt key.
    * @returns the outcome of the publication.
    */
   send(chat: string, content: unknown, options?: ImSendOptionsLike): Promise<ImSendResultLike>
+  /**
+   * Publish GFM markdown into one admitted chat through `im/send-markdown` + markdown parsing + `im/publish`.
+   */
+  sendMarkdown?(chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike>
   /**
    * The bot owning one chat.
    * @param chat - global chat key.
@@ -193,6 +202,10 @@ export interface ImService {
    * @returns the chat, or `undefined` when it was never admitted.
    */
   chat?(chat: string): ImChatLike | undefined
+  /** Derive and persist a child thread chat anchored on `rootMessage` inside `parent`, when supported. */
+  threadChat?(parent: string, rootMessage: string): Promise<ImChatLike | undefined>
+  /** Resolve and authorize a target chat through the `im/resolve-chat` waterfall. */
+  resolveChat?(request: ImResolveChatRequestLike): Promise<ImChatLike>
   readonly sessions: ImSessionsLike
   /**
    * The output renderers the host drives, by the id a session names in its
@@ -269,13 +282,17 @@ export interface ImReactionEventLike {
   readonly id?: string
 }
 
-/** One session log event (`session/event`), as far as trigger attribution reads it. */
+/** One session log event (`session/event`), as far as trigger attribution and router guardrails read it. */
 export interface SessionEventLike {
   type: string
   data?: {
     turn?: number
+    step?: number
+    name?: string
+    callId?: string
     source?: { kind?: string }
     content?: readonly { type?: string; text?: string }[]
+    message?: { isError?: boolean; source?: { callId?: string } }
   }
 }
 
@@ -325,7 +342,8 @@ export interface ImSessionSpecLike {
   key: string
   owner: string
   composition: ImCompositionLike
-  bindings: ImBindingLike[]
+  /** Default target chat of this hosted session. */
+  chat?: string
   output?: string
   parent?: string
   meta?: Record<string, unknown>
@@ -406,23 +424,27 @@ export interface DispatchIm {
     ensure(spec: ImSessionSpecLike): Promise<ImHostedRecord>
     get(keyOrId: string): ImHostedRecord | undefined
     list?(filter?: { owner?: string; chat?: string }): ImHostedRecord[]
-    bind(target: string, bindings: ImBindingLike[]): Promise<void>
+    forChat?(chat: string): ImHostedRecord[]
+    setChat?(target: string, chat: string | undefined): Promise<ImHostedRecord>
     deliver(target: string, delivery: ImDeliveryLike): Promise<void>
     agent?(target: string): Promise<{ session: LiveSessionLike }>
     trigger?(sessionId: string): ImStoredMessage | undefined
   }
   readonly history: ImHistoryLike
   chat?(chat: string): ImChatLike | undefined
+  threadChat?(parent: string, rootMessage: string): Promise<ImChatLike | undefined>
+  resolveChat?(request: ImResolveChatRequestLike): Promise<ImChatLike>
   bot?(chat: string): {
     selfId?: string
     getMessage?(chat: ChatRefLike, id: string): Promise<{ sender: { id: string; name?: string; isBot?: boolean } }>
     getChat?(chat: ChatRefLike): Promise<{ name?: string }>
-    supports?(key: string, target?: { chat: ChatRefLike; thread?: string }): boolean
+    supports?(key: string, target?: { chat: ChatRefLike }): boolean
     api?: {
       getChat?(chatId: string, query?: Record<string, unknown>, signal?: AbortSignal): Promise<{ name?: string }>
     }
   }
   send?(chat: string, content: unknown, options?: ImSendOptionsLike): Promise<ImSendResultLike>
+  sendMarkdown?(chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike>
   format(
     messages: readonly ImStoredMessage[],
     options?: { style?: 'xml' | 'line'; media?: boolean; header?: string },
@@ -480,9 +502,9 @@ export interface ImTaskDescribeLike {
   note?: string
 }
 
-/** Where a new worker may speak and which message its first turn answers (`ImTaskPlacement`). */
+/** Where a new worker speaks by default and which message its first turn answers (`ImTaskPlacement`). */
 export interface ImTaskPlacementLike {
-  bindings: ImBindingLike[]
+  chat: string
   trigger?: ImStoredMessage
 }
 
@@ -618,6 +640,8 @@ export interface StorageDomainLike {
 /** The calling agent of a tool or a prompt assembly, as far as this plugin reads it. */
 export interface AgentLike {
   session: { id: string }
+  /** Queue a steering user message for the next step of the current turn (`agent/turn-stopping` guardrail). */
+  steer?(message: PreStepMessageLike): void
 }
 
 /** Runtime context of one tool call (`ToolRunContext`). */
@@ -702,7 +726,6 @@ export interface SessionAuthLike {
     reason?: string
     title?: string
     quote?: string
-    thread?: string
     operationId?: string
     requester?: { id: string; name?: string }
   }): Promise<

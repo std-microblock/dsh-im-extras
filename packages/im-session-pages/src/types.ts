@@ -19,6 +19,8 @@ export interface ImChatLike {
   key: string
   bot: string
   ref: ChatRefLike
+  parent?: string
+  rootMessage?: string
   source: string
 }
 
@@ -26,22 +28,14 @@ export interface ImMessageLike {
   key: string
   seq: number
   chat: ImChatLike
-  thread?: { id: string; root?: string }
   sender: { id: string; name?: string; self: boolean }
-}
-
-export interface ImBindingLike {
-  chat: string
-  writable: boolean
-  home?: boolean
-  thread?: string
 }
 
 export interface ImSessionRecordLike {
   sessionId: string
   key: string
   owner: string
-  bindings: readonly ImBindingLike[]
+  chat?: string
   parent?: string
   output?: string
 }
@@ -60,7 +54,6 @@ export interface ImActivityLike {
 export interface ImSendOptionsLike {
   session?: string
   quote?: string
-  thread?: string | true
   operationId?: string
   signal?: AbortSignal
 }
@@ -75,7 +68,7 @@ export interface ImSendResultLike {
 export interface BotLike {
   status?: number
   delete(handle: unknown): Promise<void>
-  supports?(key: string, target?: { chat: ChatRefLike; thread?: string }): boolean
+  supports?(key: string, target?: { chat: ChatRefLike }): boolean
 }
 
 export interface ImOutputRendererLike {
@@ -116,9 +109,4 @@ export function pageUrl(baseUrl: string, sessionId: string): string {
 export function subagentPageUrl(baseUrl: string, childSessionId: string, parentSessionId?: string): string {
   const url = pageUrl(baseUrl, childSessionId)
   return parentSessionId ? `${url}?parent=${encodeURIComponent(parentSessionId)}` : url
-}
-
-export function homeBinding(session: { bindings: readonly ImBindingLike[] }): ImBindingLike | undefined {
-  const writable = session.bindings.filter(binding => binding.writable)
-  return writable.find(binding => binding.home === true) ?? writable[0]
 }

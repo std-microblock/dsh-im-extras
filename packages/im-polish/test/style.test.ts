@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { h } from '@deepseek-ai/cordis-plugin-im-core'
 import {
-  acceptStyled, checkStyled, diceSimilarity, mostSimilar, pickSubStyles, readAnswer, similarityKey, textContent,
+  acceptStyled, checkStyled, diceSimilarity, mostSimilar, pickSubStyles, readAnswer, similarityKey,
 } from '../src/index.ts'
 
 describe('similarity', () => {
@@ -69,29 +68,5 @@ describe('style guards', () => {
     assert.deepEqual(readAnswer(' "<no-send/>" ', '<no-send/>'), { kind: 'skip' })
     assert.deepEqual(readAnswer('```\n<no-send/>\n```', '<no-send/>'), { kind: 'skip' })
     assert.deepEqual(readAnswer('好 <no-send/>', '<no-send/>'), { kind: 'text', text: '好 <no-send/>' })
-  })
-})
-
-describe('content', () => {
-  it('reads plain strings, text, markdown and message roots', () => {
-    assert.equal(textContent('hello')?.text, 'hello')
-    assert.equal(textContent(h.text('hi'))?.markdown, false)
-    const md = textContent(h.markdown('**bold** text'))
-    assert.equal(md?.markdown, true)
-    const rebuilt = md?.rebuild('new') as { type: string; attrs: { content: string } }
-    assert.equal(rebuilt.type, 'markdown')
-    assert.equal(rebuilt.attrs.content, 'new')
-    const wrapped = textContent(h('message', h('quote', { id: 'm1' }), 'a', h('br'), 'b'))
-    assert.equal(wrapped?.text, 'a\nb')
-    const out = wrapped?.rebuild('c') as { type: string; children: { type: string }[] }
-    assert.equal(out.type, 'message')
-    assert.equal(out.children[0]?.type, 'quote')
-  })
-
-  it('refuses anything with images, cards or other elements', () => {
-    assert.equal(textContent(h('message', 'look', h('img', { src: 'https://x/y.png' }))), undefined)
-    assert.equal(textContent(h('img', { src: 'https://x/y.png' })), undefined)
-    assert.equal(textContent(['a', h('button', { id: 'b' }, 'x')]), undefined)
-    assert.equal(textContent('   '), undefined)
   })
 })

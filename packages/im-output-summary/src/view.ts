@@ -2,16 +2,15 @@
  * Element builders of the summary renderer: the platform-neutral content of the one streamed message per turn — a
  * status line, the latest progress summary or the answer so far, and (running only) the stop button.
  *
- * Each builder returns the children of the message, not the message: the turn composes `im/streaming-message` around
- * them, which is where other plugins add their own lines. Everything here is pure: the same activity and plan always
- * produce the same children, which keeps payload snapshots stable and lets the stream scheduler skip unchanged states.
+ * Each builder returns standard Satori elements (zero `<markdown>` nodes) parsed via `ctx.im.markdown.parse`, plus any
+ * trailing unclosed code fence reference so downstream `im/publish` plugins (such as `dsh-im-card`) defer rendering
+ * until a fence closes. Answers are never pre-truncated here; real platform limits are enforced post-`im/publish` by
+ * `dsh-im` (`fitLimit: true`).
  */
-import type { Child, Element } from '@deepseek-ai/cordis-plugin-im-core'
+import type { Child, Element, StreamStrategy } from '@deepseek-ai/cordis-plugin-im-core'
 import { h } from '@deepseek-ai/cordis-plugin-im-core'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { ImActivity, ImFenceBatch } from '@deepseek-ai/dsh-im'
-import { formatFenceSegment } from '@deepseek-ai/dsh-im'
-import { adaptLegacyTurnCards, CARD_FENCE, segmentsOf, type TurnCards } from './cards.ts'
+import type { ImActivity, ImMarkdownApi, ImParsedMarkdown } from '@deepseek-ai/dsh-im'
 import type { SummaryStrings } from './locale.ts'
 
 /** Characters of an error message kept in the closing line. */
@@ -19,7 +18,7 @@ export const SUMMARY_ERROR_CHARS = 200
 
 /**
  * Prefix of this renderer's stop button: `summary:stop:<sessionId>`. The plugin answers the click itself
- * (`im/button`): it stops the session when the chat the button lives in is bound to it.
+ * (`im/button`): it stops the session when the chat the button lives in matches the session's chat (or its parent).
  */
 export const STOP_BUTTON_PREFIX = 'summary:stop:'
 
@@ -45,16 +44,22 @@ export function stopTargetOf(id: string): { sessionId: string; auth: boolean } |
 /** Stop button prefix used when `dsh-im-session-auth` (`ctx.imAuth`) is mounted so stop clicks require ACL. */
 export const AUTH_STOP_BUTTON_PREFIX = 'dsh:auth-stop:'
 
+/** Running message children along with any trailing unclosed fenced `<pre>` elements present in this frame. */
+export interface RenderedView {
+  readonly children: Child[]
+  readonly unclosedFences: ReadonlySet<Element>
+}
+
 /** What one turn renders, resolved once from the stream strategy and the config in `begin`. */
 export interface SummaryPlan {
   /** The stream rewrites what the message already shows (`patch` / `edit`), so provisional content stays truthful. */
   editing: boolean
+  /** Active platform stream strategy, forwarded to `parseMarkdown` while streaming. */
+  strategy?: StreamStrategy
   /** Offer the stop control while the turn runs (`config.showStop`). */
   showStop: boolean
   /** Route stop clicks through session auth guard (`dsh:auth-stop:`) instead of the unguarded `summary:stop:`. */
   authStop?: boolean
-  /** Answer characters shown at most (`config.maxChars`). */
-  maxChars: number
   strings: SummaryStrings
   sessionId: SessionId
   /**
@@ -62,16 +67,14 @@ export interface SummaryPlan {
    * instead of saying only that the turn was cancelled. Absent for a turn stopped another way (`/stop`, the GUI).
    */
   stoppedBy?: { id: string; name?: string }
-  /** Generic fenced block batch of this turn (`ctx.im.fences`); absent when no fence renderers are registered. */
-  fences?: ImFenceBatch
-  /** Legacy card set of this turn; kept for callers that construct `SummaryPlan` directly without `fences`. */
-  cards?: TurnCards
+  /** Markdown parser (`ctx.im.markdown.parse`), guaranteed to emit standard Satori elements with zero `<markdown>` nodes. */
+  parseMarkdown: ImMarkdownApi['parse']
 }
 
-/** Resolve the active fence batch from `plan` (`plan.fences`, or an adapter over legacy `plan.cards`). */
-function fencesOf(plan: Pick<SummaryPlan, 'fences' | 'cards'>): ImFenceBatch | undefined {
-  if (plan.fences !== undefined) return plan.fences
-  return plan.cards === undefined ? undefined : adaptLegacyTurnCards(plan.cards)
+/** Safe zero-`<markdown>` fallback parser used only when a test constructs `SummaryRenderer` without `ctx.im.markdown`. */
+export function defaultParseMarkdown(source: string): ImParsedMarkdown {
+  const trimmed = source.trim()
+  return { elements: trimmed === '' ? [] : [h('p', h.text(trimmed))] }
 }
 
 /**
@@ -117,97 +120,21 @@ export function statusLine(activity: ImActivity, strings: SummaryStrings): strin
 }
 
 /**
- * The answer bounded by `maxChars`, with the truncation note when it was cut (code-point safe).
- * @param activity - the turn's activity accumulated so far.
- * @param maxChars - answer characters to show at most.
- * @param strings - string table providing the truncation note.
- * @returns the answer, or its prefix plus the truncation note when it exceeded `maxChars` code points.
- */
-export function boundedAnswer(
-  activity: ImActivity,
-  maxChars: number,
-  strings: SummaryStrings,
-  fences?: ImFenceBatch,
-): string {
-  const answer = answerOf(activity)
-  // Registered fenced block sources (cards, diagrams, …) are code, not reading matter: only the prose counts against
-  // the bound, and a cut never lands inside a registered fenced block.
-  if (fences !== undefined && fences.hasRenderers) {
-    const segments = fences.split(answer, { allowUnclosed: true })
-    if (segments.some(segment => segment.kind === 'fence')) {
-      let budget = maxChars
-      let out = ''
-      for (const segment of segments) {
-        if (segment.kind === 'fence') {
-          out += `\n${formatFenceSegment(segment)}${segment.complete ? '\n' : ''}`
-          continue
-        }
-        const chars = Array.from(segment.text)
-        if (chars.length <= budget) {
-          out += segment.text
-          budget -= chars.length
-          continue
-        }
-        return `${out}${chars.slice(0, budget).join('').trimEnd()}${strings.truncated}`
-      }
-      return out.trim()
-    }
-  } else {
-    const segments = segmentsOf(answer)
-    if (segments.some(segment => segment.kind === 'card')) {
-      let budget = maxChars
-      let out = ''
-      for (const segment of segments) {
-        if (segment.kind === 'card') {
-          out += `\n\`\`\`satori-tsx\n${segment.source}${segment.complete ? '\n```\n' : ''}`
-          continue
-        }
-        const chars = Array.from(segment.text)
-        if (chars.length <= budget) {
-          out += segment.text
-          budget -= chars.length
-          continue
-        }
-        return `${out}${chars.slice(0, budget).join('').trimEnd()}${strings.truncated}`
-      }
-      return out.trim()
-    }
-  }
-  const chars = Array.from(answer)
-  if (chars.length <= maxChars) return answer
-  return `${chars.slice(0, maxChars).join('').trimEnd()}${strings.truncated}`
-}
-
-/**
- * The answer as message children: markdown, with each registered fenced block replaced by its renderer's output.
- * Without registered fence renderers the answer stays a single markdown element.
- * @param answer - the bounded answer.
- * @param plan - the turn's plan (its fence batch).
- * @returns the children.
- */
-export function answerBody(answer: string, plan: SummaryPlan): Child[] {
-  const fences = fencesOf(plan)
-  if (fences === undefined) return [h.markdown(answer)]
-  return fences.render(answer, { allowUnclosed: true })
-}
-
-/**
- * The settled answer with blocks of `targetLang` replaced by their slot placeholders (for post-send `adopt`).
- * @param answer - the bounded answer the message was built from.
+ * Parse the answer markdown into standard Satori elements via `plan.parseMarkdown` (zero `<markdown>` nodes).
+ * @param answer - the full answer markdown text (never pre-truncated).
  * @param plan - the turn's plan.
- * @param footer - the footer line of the message.
- * @param targetLang - canonical fence language whose blocks emit slot placeholders (defaults to `satori-tsx`).
- * @returns the slotted children, or `undefined` when no block requires adoption.
+ * @param options - whether this frame is final (`true` by default).
+ * @returns parsed elements and optional trailing unclosed `<pre>` reference.
  */
-export function slottedContent(
+export function answerBody(
   answer: string,
   plan: SummaryPlan,
-  footer: Child[],
-  targetLang = CARD_FENCE,
-): Child[] | undefined {
-  const fences = fencesOf(plan)
-  if (fences === undefined || fences.adoptCount === 0) return undefined
-  return [...fences.slotted(answer, targetLang, { allowUnclosed: true }), h('small', ...footer)]
+  options?: { readonly final?: boolean },
+): ImParsedMarkdown {
+  return plan.parseMarkdown(answer, {
+    ...plan.strategy === undefined ? {} : { strategy: plan.strategy },
+    final: options?.final ?? true,
+  })
 }
 
 /**
@@ -293,47 +220,66 @@ export function footerLine(activity: ImActivity, plan: SummaryPlan): Child[] {
 }
 
 /**
- * Running state: status line, then the latest progress summary or else the answer so far, plus the stop control.
+ * Running state: status line, then the latest progress summary or else the answer so far (parsed via
+ * `plan.parseMarkdown` with `final: false`), plus the stop control and any trailing unclosed code fence reference.
  *
  * `undefined` when there is nothing to show yet — a platform that can only append or only publish the final message
  * has no status line, so an empty answer must not open the stream with an empty message.
  * @param activity - the running turn's activity.
  * @param plan - the turn's resolved rendering plan.
  * @param summary - the latest model-written progress summary of the turn; only shown where the message is editable.
- * @returns the message's children, or `undefined` when the stream has nothing to show yet.
+ * @returns the message's children and unclosed fences, or `undefined` when the stream has nothing to show yet.
  */
 export function runningContent(
   activity: ImActivity,
   plan: SummaryPlan,
   summary?: string,
   options?: { includeStop?: boolean },
-): Child[] | undefined {
-  const answer = boundedAnswer(activity, plan.maxChars, plan.strings, fencesOf(plan))
-  if (!plan.editing) return answer ? answerBody(answer, plan) : undefined
+): RenderedView | undefined {
+  const answer = answerOf(activity)
+  if (!plan.editing) {
+    if (!answer) return undefined
+    const parsed = answerBody(answer, plan, { final: false })
+    if (parsed.elements.length === 0) return undefined
+    const unclosedFences = new Set<Element>()
+    if (parsed.unclosedFence !== undefined) unclosedFences.add(parsed.unclosedFence)
+    return { children: parsed.elements, unclosedFences }
+  }
   const children: Child[] = [h('small', h.text(statusLine(activity, plan.strings)))]
-  // A summary replaces the answer so far: the turn's intermediate narration is what the summary condenses. Cards are
-  // part of the answer, so they show only while the answer does.
-  if (summary !== undefined && summary !== '') children.push(h.markdown(summary))
-  else if (answer) children.push(...answerBody(answer, plan))
+  const unclosedFences = new Set<Element>()
+  // A summary replaces the answer so far: the turn's intermediate narration is what the summary condenses.
+  if (summary !== undefined && summary !== '') {
+    const parsed = plan.parseMarkdown(summary, {
+      ...plan.strategy === undefined ? {} : { strategy: plan.strategy },
+      final: true,
+    })
+    children.push(...parsed.elements)
+  } else if (answer) {
+    const parsed = answerBody(answer, plan, { final: false })
+    children.push(...parsed.elements)
+    if (parsed.unclosedFence !== undefined) unclosedFences.add(parsed.unclosedFence)
+  }
   // Never in an append-only or final-only stream: the control would repeat in every appended suffix and could not be
   // taken back again, which is why `editing` is the condition.
   if (plan.showStop && options?.includeStop !== false) children.push(stopButton(plan))
-  return children
+  return { children, unclosedFences }
 }
 
 /**
- * Final state: the answer and its footer; an error line when the turn failed without answering.
+ * Final state: the full answer parsed into Satori elements (`final: true`) and its footer; an error line when the turn
+ * failed without answering.
  * @param activity - the finished turn's activity.
  * @param plan - the turn's resolved rendering plan.
  * @returns the settled message's children, or `undefined` to leave the stream's last state in place.
  */
 export function finalContent(activity: ImActivity, plan: SummaryPlan): Child[] | undefined {
-  const answer = boundedAnswer(activity, plan.maxChars, plan.strings, fencesOf(plan))
+  const answer = answerOf(activity)
   if (answer) {
     // A failed turn's text is what it managed to say before it broke: mark it, so nobody reads half an answer — or a
     // line of the model's own narration — as the conclusion.
     const partial = activity.status === 'error' ? [h('small', h.text(plan.strings.partial))] : []
-    return [...answerBody(answer, plan), ...partial, h('small', ...footerLine(activity, plan))]
+    const parsed = answerBody(answer, plan, { final: true })
+    return [...parsed.elements, ...partial, h('small', ...footerLine(activity, plan))]
   }
   if (activity.error !== undefined) return [h('small', h.text(plan.strings.error(failureOf(activity.error))))]
   return undefined

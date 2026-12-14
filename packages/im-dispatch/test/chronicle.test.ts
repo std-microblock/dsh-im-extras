@@ -32,7 +32,7 @@ test('Chronicle compacts events with monotonic #id and skips ephemeral messages'
   await harness.host.startTask(main, { title: '发版卡片', messages: ['#1'] }, 'start-1')
 
   // Real bot reply -> MUST enter Chronicle.
-  await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: '结论已同步：卡片上线。' }, children: [] })
+  await harness.im.sendMarkdown(CHAT_KEY, '结论已同步：卡片上线。')
 
   // Ephemeral messages -> MUST NOT enter Chronicle (even when stored before explicit tracking).
   harness.im.store('🔗 查看工作过程', quiet({ sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true } }))
@@ -75,7 +75,7 @@ test('Chronicle fork queries maintain exact prefix-cache invariance across seale
 
   // Produce 4 entries: chunk #1..#3 sealed, entry #4 in tail.
   for (let i = 1; i <= 4; i++) {
-    await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: `真实交付进展 #${i}` }, children: [] })
+    await harness.im.sendMarkdown(CHAT_KEY, `真实交付进展 #${i}`)
   }
   await harness.chronicle.flush()
   const status1 = await harness.chronicle.status()
@@ -105,7 +105,7 @@ test('Chronicle fork queries maintain exact prefix-cache invariance across seale
   assert.match(String(call2.messages.at(-1)?.content[0]?.text), /第二个问题/)
 
   // Appending entry #5 modifies only tail, leaving sealed Chunk 0 completely byte-identical.
-  await harness.im.send(OTHER_KEY, { type: 'markdown', attrs: { content: '群2 新结论 #5' }, children: [] })
+  await harness.im.sendMarkdown(OTHER_KEY, '群2 新结论 #5')
   await harness.chronicle.flush()
   llm.calls.length = 0
   await harness.chronicle.query({ question: '第三个问题' })
@@ -121,7 +121,7 @@ test('Chronicle bulk-evicts oldest ~25% sealed chunks once maxEntries is exceede
   const harness = boot({ chronicle: { chunkSize: 4, maxEntries: 100 } })
   // Exceed 100 entries (104 = 26 chunks of 4).
   for (let i = 1; i <= 104; i++) {
-    await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: `批量消息 ${i}` }, children: [] })
+    await harness.im.sendMarkdown(CHAT_KEY, `批量消息 ${i}`)
   }
   await harness.chronicle.flush()
   const status = await harness.chronicle.status()
@@ -130,7 +130,7 @@ test('Chronicle bulk-evicts oldest ~25% sealed chunks once maxEntries is exceede
   assert.equal(status.latestId, 104)
 
   // Subsequent entries do NOT evict one-by-one until hitting maxEntries again.
-  await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: '新增条目 105' }, children: [] })
+  await harness.im.sendMarkdown(CHAT_KEY, '新增条目 105')
   await harness.chronicle.flush()
   const afterOneMore = await harness.chronicle.status()
   assert.equal(afterOneMore.entries, status.entries + 1)
@@ -158,7 +158,7 @@ test('Chronicle never records tasks, routes, or bot replies from direct/private 
   }))
 
   // A normal group reply MUST still enter Chronicle.
-  await harness.im.send(CHAT_KEY, { type: 'markdown', attrs: { content: '群聊公开结论' }, children: [] })
+  await harness.im.sendMarkdown(CHAT_KEY, '群聊公开结论')
   await harness.chronicle.flush()
 
   const status = await harness.chronicle.status()

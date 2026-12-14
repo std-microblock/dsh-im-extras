@@ -127,6 +127,10 @@ export function messageType(content: ElementLike): string {
  * @returns the rule input.
  */
 export function ruleInput(message: ImStoredMessage, addressed = message.addressed): RuleInput {
+  const isThread = message.chat.ref.type === 'thread'
+  const rootId = isThread
+    ? (message.chat.ref.rootMessageId ?? (message.chat.rootMessage === undefined ? null : splitKey(message.chat.rootMessage).id))
+    : null
   return {
     id: splitKey(message.key).id,
     source: message.chat.source,
@@ -137,8 +141,8 @@ export function ruleInput(message: ImStoredMessage, addressed = message.addresse
     content: message.text,
     type: messageType(message.content),
     time: message.time,
-    thread_id: message.thread?.id ?? null,
-    root_id: message.thread?.root ?? null,
+    thread_id: isThread ? message.chat.ref.id : null,
+    root_id: rootId,
     parent_id: message.quote === undefined ? null : splitKey(message.quote.key).id,
     resources: mediaOf(message.content).map(({ type, element }) => {
       const name = element.attrs.name ?? element.attrs.alt

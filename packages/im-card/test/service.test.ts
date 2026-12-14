@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { bundleCard } from '../src/bundle.ts'
+import { imCardsDomain } from '../src/domain.ts'
 import { CardService, CARD_BUTTON_PREFIX, requesterFrom } from '../src/service.ts'
 import { vendor } from './vendor.ts'
 
@@ -615,18 +616,31 @@ export default function R() {
   </message>
 }`
 
-test('agent.send passes card trigger and envelope context for threaded cards across restarts', async () => {
+test('agent.send passes card trigger and envelope context for Thread Chat cards across restarts', async () => {
   const h = harness()
   const stored = new Map<string, any>()
-  const chatObj = { key: CHAT, bot: 'lark:test', ref: { id: 'oc_1', type: 'group' }, source: 's1' }
-  h.im.chat = () => chatObj
+  const parentRef = { id: 'oc_1', type: 'group' as const }
+  const threadChatKey = 'lark:test|oc_1#om_root'
+  const threadChatObj = {
+    key: threadChatKey,
+    bot: 'lark:test',
+    ref: { id: 'oc_1#om_root', type: 'thread' as const, parent: parentRef, rootMessageId: 'om_root' },
+    parent: 'lark:test|oc_1',
+    rootMessage: 'lark:test|om_root',
+    source: 's1',
+  }
+  let threadChatCalled = false
+  h.im.chat = (key: string) => (key === threadChatKey ? threadChatObj : undefined)
+  h.im.threadChat = async () => {
+    threadChatCalled = true
+    return undefined
+  }
   h.im.send = async (_chat: string, content: any) => {
     const id = 'om_card_1'
     const msg = {
       key: `lark:test|${id}`,
       seq: 12,
-      chat: chatObj,
-      thread: { id: 'omt_42', root: 'om_root' },
+      chat: threadChatObj,
       sender: { id: 'ou_bot', isBot: true, self: true },
       content,
       text: core.toText(content),
@@ -634,7 +648,7 @@ test('agent.send passes card trigger and envelope context for threaded cards acr
       addressed: false,
       time: 1000,
       via: 'self',
-      referrer: { chatId: 'oc_1', messageId: id, threadId: 'omt_42', rootId: 'om_root' },
+      referrer: { chatId: 'oc_1', messageId: id },
     }
     stored.set(msg.key, msg)
     h.sent.push({ id, text: msg.text, content })
@@ -643,9 +657,9 @@ test('agent.send passes card trigger and envelope context for threaded cards acr
       message: msg,
       handle: {
         bot: 'lark:test',
-        target: { chat: chatObj.ref, thread: 'omt_42' },
+        target: { chat: threadChatObj.ref },
         mode: 'card',
-        parts: [{ id, kind: 'card-inline', time: 1000, thread: msg.thread }],
+        parts: [{ id, kind: 'card-inline', time: 1000 }],
         createdAt: 1000,
         edits: 0,
         content,
@@ -662,39 +676,39 @@ test('agent.send passes card trigger and envelope context for threaded cards acr
   const service = new CardService(h.ctx, h.im, config)
   await service.open()
   const bundle = await bundleCard({ inline: RELAY, cwd: '/w' }, { read: async () => undefined }, { maxModules: 4, maxBytes: 1e5 })
-  const published = await service.publish({ bundle, props: {}, session: 'im-s1' as any, chat: CHAT as any, thread: 'omt_42' })
+  const published = await service.publish({ bundle, props: {}, session: 'im-s1' as any, chat: threadChatKey as any })
   assert.equal(published.seq, 12)
-  assert.equal(published.thread, 'omt_42')
-  assert.equal((h.tables.get('cards')!.get(published.id) as any).thread, 'omt_42')
+  assert.equal((h.tables.get('cards')!.get(published.id) as any).chat, threadChatKey)
   await service.dispose()
 
-  // Restart: persisted thread survives and click passes trigger + full envelope.
+  // Restart: card already living in a Thread Chat keeps that Thread Chat without calling im.threadChat.
   const again = new CardService(h.ctx, h.im, config)
   await again.open()
   const [btn] = buttonsOf(h.sent[0].content)
   h.emit('im/button', {
     id: btn!,
-    chat: chatObj,
+    chat: threadChatObj,
     message: stored.get('lark:test|om_card_1'),
     user: { id: 'ou_alice', name: 'Alice' },
     time: 2000,
     raw: { id: 'ev_1', respond: async () => {}, defer() {} },
   })
   await wait(300)
+  assert.equal(threadChatCalled, false, 'card already in a Thread Chat does not derive a nested thread')
   assert.equal(h.deliveries.length, 1)
   const delivered = h.deliveries[0].d
   assert.equal(delivered.trigger.key, 'lark:test|om_card_1')
-  assert.deepEqual(delivered.trigger.thread, { id: 'omt_42', root: 'om_root' })
+  assert.equal(delivered.trigger.chat.key, threadChatKey)
   assert.match(
     delivered.content[0].text,
-    /^<im-card id="[^"]+" chat="lark:test\|oc_1" message="lark:test\|om_card_1" seq="#12" thread="omt_42" user="Alice" user-id="ou_alice" \/>/,
+    /^<im-card id="[^"]+" chat="lark:test\|oc_1#om_root" message="lark:test\|om_card_1" seq="#12" user="Alice" user-id="ou_alice" \/>/,
   )
 
   // Even if im.history later evicts the card message, persisted record fields still supply a fallback trigger.
   stored.clear()
   h.emit('im/button', {
     id: btn!,
-    chat: chatObj,
+    chat: threadChatObj,
     user: { id: 'ou_bob', name: 'Bob' },
     time: 3000,
     raw: { id: 'ev_2', respond: async () => {}, defer() {} },
@@ -703,37 +717,63 @@ test('agent.send passes card trigger and envelope context for threaded cards acr
   assert.equal(h.deliveries.length, 2)
   const evicted = h.deliveries[1].d
   assert.equal(evicted.trigger.key, 'lark:test|om_card_1')
-  assert.equal(evicted.trigger.chat.key, CHAT)
-  assert.deepEqual(evicted.trigger.thread, { id: 'omt_42' })
+  assert.equal(evicted.trigger.chat.key, threadChatKey)
   assert.match(
     evicted.content[0].text,
-    /^<im-card id="[^"]+" chat="lark:test\|oc_1" message="lark:test\|om_card_1" thread="omt_42" user="Bob" user-id="ou_bob" \/>/,
+    /^<im-card id="[^"]+" chat="lark:test\|oc_1#om_root" message="lark:test\|om_card_1" user="Bob" user-id="ou_bob" \/>/,
   )
   await again.dispose()
 })
 
-test('agent.send auto-threads top-level group cards on thread-capable platforms, and skips DM / QQ / other-thread sessions', async () => {
-  const workChat = { key: 'lark:test|oc_work', bot: 'lark:test', ref: { id: 'oc_work', type: 'group' }, source: 's1' }
-  const dmChat = { key: 'lark:test|oc_dm', bot: 'lark:test', ref: { id: 'oc_dm', type: 'direct' }, source: 's1' }
-  const qqChat = { key: 'qq:100|g_1', bot: 'qq:100', ref: { id: 'g_1', type: 'group' }, source: 's2' }
+test('agent.send derives child Thread Chat for top-level group cards via im.threadChat, and skips DM / QQ / other-thread sessions', async () => {
+  const workChat = { key: 'lark:test|oc_work', bot: 'lark:test', ref: { id: 'oc_work', type: 'group' as const }, source: 's1' }
+  const dmChat = { key: 'lark:test|oc_dm', bot: 'lark:test', ref: { id: 'oc_dm', type: 'direct' as const }, source: 's1' }
+  const qqChat = { key: 'qq:100|g_1', bot: 'qq:100', ref: { id: 'g_1', type: 'group' as const }, source: 's2' }
+  const otherThreadChat = {
+    key: 'lark:test|oc_work#om_other',
+    bot: 'lark:test',
+    ref: { id: 'oc_work#om_other', type: 'thread' as const, parent: workChat.ref, rootMessageId: 'om_other' },
+    parent: workChat.key,
+    rootMessage: 'lark:test|om_other',
+    source: 's1',
+  }
 
   const runCase = async (opts: {
-    chat: typeof workChat
+    chat: { key: string; bot: string; ref: { id: string; type: 'group' | 'direct' }; source: string }
     platform?: string
     supportsThread?: boolean
-    bindings?: { chat: string; writable: boolean; home?: boolean; thread?: string }[]
+    sessionChat?: string
   }) => {
     const h = harness()
     const stored = new Map<string, any>()
+    const chats = new Map<string, any>([
+      [opts.chat.key, opts.chat],
+      [otherThreadChat.key, otherThreadChat],
+    ])
     const bot = {
       id: opts.chat.bot,
       platform: opts.platform ?? 'lark',
       editPayload: async () => {},
-      ...(opts.supportsThread === undefined ? {} : { supports: () => opts.supportsThread }),
     }
+    const threadChatCalls: [string, string][] = []
     h.im.bot = () => bot
-    h.im.chat = () => opts.chat
-    h.im.sessions.get = () => opts.bindings === undefined ? undefined : { sessionId: 'im-s1', bindings: opts.bindings }
+    h.im.chat = (key: string) => chats.get(key)
+    h.im.threadChat = async (parent: string, root: string) => {
+      threadChatCalls.push([parent, root])
+      if (opts.supportsThread === false) return undefined
+      const rootId = root.includes('|') ? root.split('|')[1]! : root
+      const derived = {
+        key: `${parent}#${rootId}`,
+        bot: opts.chat.bot,
+        ref: { id: `${opts.chat.ref.id}#${rootId}`, type: 'thread' as const, parent: opts.chat.ref, rootMessageId: rootId },
+        parent,
+        rootMessage: `${opts.chat.bot}|${rootId}`,
+        source: opts.chat.source,
+      }
+      chats.set(derived.key, derived)
+      return derived
+    }
+    h.im.sessions.get = () => opts.sessionChat === undefined ? undefined : { sessionId: 'im-s1', chat: opts.sessionChat }
     h.im.send = async (_chat: string, content: any) => {
       const id = 'om_top'
       const msg = {
@@ -782,74 +822,124 @@ test('agent.send auto-threads top-level group cards on thread-capable platforms,
     })
     await wait(300)
     await service.dispose()
-    return h.deliveries[0].d
+    return { delivery: h.deliveries[0].d, threadChatCalls }
   }
 
-  // Top-level group card on Lark with chat-wide bindings -> auto-threads under the card message id.
-  const openGroup = await runCase({
-    chat: workChat,
-    bindings: [
-      { chat: 'lark:test|oc_home', writable: true, home: true },
-      { chat: workChat.key, writable: true },
-    ],
-  })
-  assert.equal(openGroup.trigger.chat.key, workChat.key)
-  assert.deepEqual(openGroup.trigger.thread, { id: 'om_top', root: 'om_top' })
-  assert.match(openGroup.content[0].text, /chat="lark:test\|oc_work" message="lark:test\|om_top" seq="#20" thread="om_top"/)
+  // Top-level group card on Lark with group session -> derives child Thread Chat under the card message.
+  const openGroup = await runCase({ chat: workChat, sessionChat: workChat.key })
+  assert.deepEqual(openGroup.threadChatCalls, [['lark:test|oc_work', 'lark:test|om_top']])
+  assert.equal(openGroup.delivery.trigger.chat.key, 'lark:test|oc_work#om_top')
+  assert.equal(openGroup.delivery.trigger.chat.ref.type, 'thread')
+  assert.match(openGroup.delivery.content[0].text, /chat="lark:test\|oc_work#om_top" message="lark:test\|om_top" seq="#20"/)
 
-  // Direct chat -> keeps trigger without synthetic thread.
-  const dm = await runCase({ chat: dmChat, bindings: [{ chat: dmChat.key, writable: true, home: true }] })
-  assert.equal(dm.trigger.chat.key, dmChat.key)
-  assert.equal(dm.trigger.thread, undefined)
-  assert.doesNotMatch(dm.content[0].text, / thread="/)
+  // Direct chat -> keeps DM chat without calling im.threadChat.
+  const dm = await runCase({ chat: dmChat, sessionChat: dmChat.key })
+  assert.deepEqual(dm.threadChatCalls, [])
+  assert.equal(dm.delivery.trigger.chat.key, dmChat.key)
+  assert.match(dm.delivery.content[0].text, /chat="lark:test\|oc_dm"/)
 
-  // QQ group -> threadless platform, no synthetic thread.
-  const qq = await runCase({ chat: qqChat, platform: 'qq', bindings: [{ chat: qqChat.key, writable: true }] })
-  assert.equal(qq.trigger.chat.key, qqChat.key)
-  assert.equal(qq.trigger.thread, undefined)
-  assert.doesNotMatch(qq.content[0].text, / thread="/)
+  // QQ group -> threadless platform, keeps group chat.
+  const qq = await runCase({ chat: qqChat, platform: 'qq', sessionChat: qqChat.key })
+  assert.deepEqual(qq.threadChatCalls, [])
+  assert.equal(qq.delivery.trigger.chat.key, qqChat.key)
 
-  // Bot explicitly denies message.thread -> no synthetic thread.
-  const denied = await runCase({ chat: workChat, supportsThread: false, bindings: [{ chat: workChat.key, writable: true }] })
-  assert.equal(denied.trigger.thread, undefined)
+  // Bot returns undefined from threadChat -> keeps original group chat.
+  const denied = await runCase({ chat: workChat, supportsThread: false, sessionChat: workChat.key })
+  assert.equal(denied.delivery.trigger.chat.key, workChat.key)
 
-  // Session exclusively confined to another thread in this chat -> do not synthesize a conflicting thread id.
-  const confined = await runCase({
-    chat: workChat,
-    bindings: [{ chat: workChat.key, writable: true, thread: 'omt_other' }],
-  })
-  assert.equal(confined.trigger.thread, undefined)
-  assert.doesNotMatch(confined.content[0].text, / thread="/)
+  // Session confined to another Thread Chat in this group -> do not synthesize a conflicting child Thread Chat.
+  const confined = await runCase({ chat: workChat, sessionChat: otherThreadChat.key })
+  assert.deepEqual(confined.threadChatCalls, [])
+  assert.equal(confined.delivery.trigger.chat.key, workChat.key)
 })
 
-test('adoptHost persists thread onto host and embedded slot card records', async () => {
+test('adoptHost persists host and slot card records cleanly, and storage schema tolerates legacy ungranted/thread fields', async () => {
   const h = harness()
+  const threadChatKey = 'lark:test|oc_1#om_root'
   const service = new CardService(h.ctx, h.im, config)
   await service.open()
   const bundle = await bundleCard({ inline: RELAY, cwd: '/w' }, { read: async () => undefined }, { maxModules: 4, maxBytes: 1e5 })
   const slot = await service.mountSlot({
-    bundle, props: {}, session: 'im-s1' as any, chat: CHAT as any, host: 'host-1', index: 0,
+    bundle, props: {}, session: 'im-s1' as any, chat: threadChatKey as any, host: 'host-1', index: 0,
   })
   await service.adoptHost('host-1', {
     bot: 'lark:test',
-    target: { chat: { id: 'oc_1', type: 'group' }, thread: 'omt_slot' },
+    target: { chat: { id: 'oc_1#om_root', type: 'thread', parent: { id: 'oc_1', type: 'group' }, rootMessageId: 'om_root' } },
     mode: 'card',
-    parts: [{ id: 'om_host', kind: 'card-inline', time: 1000, thread: { id: 'omt_slot', root: 'om_root' } }],
+    parts: [{ id: 'om_host', kind: 'card-inline', time: 1000 }],
     createdAt: 1000,
     edits: 0,
     content: core.h('message'),
   } as any, core.h('message', CardService.slot(0)), [slot.id])
 
-  assert.equal((h.tables.get('hosts')!.get('host-1') as any).thread, 'omt_slot')
-  assert.equal((h.tables.get('cards')!.get(slot.id) as any).thread, 'omt_slot')
+  assert.equal((h.tables.get('hosts')!.get('host-1') as any).chat, threadChatKey)
   assert.deepEqual(service.cardsOf('im-s1' as any)[0], {
     id: slot.id,
     entry: bundle.entry,
-    chat: CHAT,
+    chat: threadChatKey,
     message: 'om_host',
-    thread: 'omt_slot',
     closed: false,
     updatedAt: (h.tables.get('cards')!.get(slot.id) as any).updatedAt,
   })
+
+  // Existing persisted card/host records with legacy `ungranted` and `thread` fields still validate cleanly.
+  const legacyCard = imCardsDomain.tables.cards.valueSchema.parse({
+    id: 'legacy-1',
+    session: 'im-s1',
+    chat: CHAT,
+    thread: 'omt_old',
+    ungranted: true,
+    placement: { kind: 'message' },
+    bundle: { entry: 'inline:card.tsx', script: '', files: [] },
+    props: {},
+    closed: false,
+    createdAt: 1,
+    updatedAt: 2,
+  })
+  assert.equal(legacyCard.id, 'legacy-1')
+  const legacyHost = imCardsDomain.tables.hosts.valueSchema.parse({
+    id: 'legacy-host',
+    chat: CHAT,
+    bot: 'lark:test',
+    message: 'om_1',
+    thread: 'omt_old',
+    content: {},
+    cards: [],
+    createdAt: 1,
+  })
+  assert.equal(legacyHost.id, 'legacy-host')
+
   await service.dispose()
+})
+
+test('clicking an inert button on Lark answers cleanly without reviving or editing the card', async () => {
+  const h = harness()
+  const service = new CardService(h.ctx, h.im, config)
+  await service.open()
+  const bundle = await bundleCard(
+    { inline: 'export default () => <message><button variant="text" disabled>1 / 5</button></message>', cwd: '/w' },
+    { read: async () => undefined },
+    { maxModules: 4, maxBytes: 1e5 },
+  )
+  const published = await service.publish({ bundle, props: {}, session: 'im-s1' as any, chat: CHAT as any })
+  assert.equal(published.status, 'confirmed')
+  const [inertBtn] = buttonsOf(h.sent[0].content)
+  assert.equal(inertBtn, `${CARD_BUTTON_PREFIX}${published.id}:inert`)
+
+  await service.dispose()
+  const again = new CardService(h.ctx, h.im, config)
+  await again.open()
+  const restores = countRestores(again)
+  const answers: any[] = []
+  h.emit('im/button', {
+    id: inertBtn,
+    user: { id: 'ou_a' },
+    time: Date.now(),
+    raw: { id: 'ev_inert', respond: async (a: any) => { answers.push(a) }, defer() {} },
+  })
+  await wait(300)
+  assert.deepEqual(answers, [{}], 'Lark callback still receives an empty response')
+  assert.equal(restores(), 0, 'inert click does not wake the card VM')
+  assert.equal(h.edits.length, 0, 'inert click does not republish/edit the card')
+  await again.dispose()
 })

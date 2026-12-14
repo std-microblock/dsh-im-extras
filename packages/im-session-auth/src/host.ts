@@ -32,10 +32,8 @@ export interface ImCardsLike {
     session: SessionId
     chat: ImChatKey
     quote?: ImMessageKey
-    thread?: string
     operationId?: string
     requester?: SessionUser
-    grant?: boolean
   }): Promise<{ id: string; status: string; message?: string; error?: string }>
 }
 
@@ -453,7 +451,6 @@ export class SessionAuthHost implements ImSessionAuth {
         session: sid,
         chat: request.chat,
         ...(request.quote === undefined ? {} : { quote: request.quote }),
-        ...(request.thread === undefined ? {} : { thread: request.thread }),
         ...(request.operationId === undefined ? {} : { operationId: request.operationId }),
         ...(requester === undefined ? {} : { requester }),
       })
@@ -745,37 +742,30 @@ export class SessionAuthHost implements ImSessionAuth {
     await this.opened
     const chat = message.chat.key
     const records = this.im.sessions.forChat(chat)
-    const thread = message.thread?.id
+    const isThread = message.chat.ref?.type === 'thread'
     const cmdName = message.command.name
     const agents = this.ctx.get('agents') as { get?(id: string): { status?: string } | undefined } | undefined
 
     let targeted: ImSessionRecord[]
-    if (thread !== undefined) {
-      targeted = records.filter(record => record.bindings.some(binding => binding.chat === chat && binding.thread === thread))
-    } else {
-      const homeNoThread = records.filter(record =>
-        record.bindings.some(binding => binding.chat === chat && binding.home === true && binding.thread === undefined),
+    if (isThread) {
+      targeted = records
+    } else if (cmdName === 'stop') {
+      targeted = records.filter(record =>
+        record.parent === undefined
+        || agents?.get === undefined
+        || agents.get(record.sessionId)?.status === 'running',
       )
-      // In threadless chats (e.g. QQ groups), task workers share `thread: undefined` with the chat router.
-      // Read-only or router-reset commands (`/help`, `/status`, `/clear`, `/new`) never act on task workers,
-      // and `/stop` only affects task workers that are currently running.
-      if (cmdName === 'help' || cmdName === 'status' || cmdName === 'clear' || cmdName === 'new') {
-        targeted = homeNoThread.filter(record => record.parent === undefined)
-      } else if (cmdName === 'stop') {
-        targeted = homeNoThread.filter(record =>
-          record.parent === undefined
-          || agents?.get === undefined
-          || agents.get(record.sessionId)?.status === 'running',
-        )
-      } else {
-        targeted = homeNoThread.filter(record => record.parent === undefined)
-      }
+    } else {
+      // In threadless chats (e.g. QQ groups), task workers share the chat key with the chat router.
+      // Read-only or router-reset commands (`/help`, `/status`, `/clear`, `/new`) and other non-stop commands
+      // act only on parent-less sessions, never on task workers.
+      targeted = records.filter(record => record.parent === undefined)
     }
 
     const blocked = targeted.find(record => this.isExclusive(record.sessionId) && !this.canInteract(record.sessionId, message.sender.id))
     if (blocked === undefined) return await next()
 
-    const throttleKey = `cmd\0${chat}\0${thread ?? ''}\0${message.sender.id}`
+    const throttleKey = `cmd\0${chat}\0${message.sender.id}`
     if (this.shouldReplyRefusal(throttleKey)) {
       const owner = this.sessions.get(blocked.sessionId)?.owner
       const ownerFragment = owner !== undefined

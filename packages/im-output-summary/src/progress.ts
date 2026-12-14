@@ -20,11 +20,46 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmCallConfig } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
-import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { PluginRecordMap, PluginRecordType, Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { deadline } from '@deepseek-ai/dsh-timeout'
 import type { SummaryConfig } from './config.ts'
 import { normalizeSummary, progressPrompt } from './prompt.ts'
+
+type AppendPluginRecordFn = <K extends Extract<keyof PluginRecordMap, PluginRecordType>>(
+  session: Session,
+  type: K,
+  data: PluginRecordMap[K],
+) => unknown
+
+let resolvedAppendPluginRecord: AppendPluginRecordFn | undefined
+let appendPluginRecordPromise: Promise<AppendPluginRecordFn | undefined> | undefined
+
+function loadAppendPluginRecord(): Promise<AppendPluginRecordFn | undefined> {
+  if (resolvedAppendPluginRecord !== undefined) return Promise.resolve(resolvedAppendPluginRecord)
+  appendPluginRecordPromise ??= (async () => {
+    for (const specifier of ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session']) {
+      try {
+        const mod = await import(specifier) as { appendPluginRecord?: AppendPluginRecordFn }
+        if (typeof mod.appendPluginRecord === 'function') {
+          resolvedAppendPluginRecord = mod.appendPluginRecord
+          return mod.appendPluginRecord
+        }
+      } catch {
+        // Fall through to the next candidate package specifier.
+      }
+    }
+    return undefined
+  })()
+  return appendPluginRecordPromise
+}
+
+function appendPluginRecord<K extends Extract<keyof PluginRecordMap, PluginRecordType>>(
+  session: Session,
+  type: K,
+  data: PluginRecordMap[K],
+): void {
+  resolvedAppendPluginRecord?.(session, type, data)
+}
 
 /** Exact auxiliary input recorded before one progress-summary dispatch. */
 export interface ImProgressSummaryRequestEventData {
@@ -108,6 +143,7 @@ export class ProgressSummarizer implements ProgressSource {
 
   /** Subscribe the agent-loop requests and end every watch when `ctx` is disposed. */
   start(): void {
+    void loadAppendPluginRecord()
     this.ctx.on('llm/stream', (options, next) => {
       this.observe(options)
       return next()
@@ -210,6 +246,7 @@ export class ProgressSummarizer implements ProgressSource {
 
   /** Fork the snapshot's request with the progress question, log it, and return the normalized reply. */
   private async summarize(watch: Watch, snapshot: Snapshot, signal: AbortSignal): Promise<string> {
+    await loadAppendPluginRecord()
     const session = this.ctx.sessions.get(watch.sessionId)
     if (session === undefined) throw new Error('the session is no longer live')
     using callDeadline = deadline(signal, this.config.progressTimeoutMs, PROGRESS_SUMMARY_TIMEOUT_CODE)

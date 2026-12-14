@@ -25,7 +25,7 @@ export interface ImWhitelistConfig {
   admins: string[]
   /** Minimum interval (ms) between duplicate refusal cards in the same chat (default 5 s). */
   noticeCooldownMs: number
-  /** Drop session-originated outbound sends (`im/before-send`) targeting non-whitelisted chats. */
+  /** Block session-originated outbound sends (`im/resolve-chat` + `im/publish`) targeting non-whitelisted chats. */
   blockSessionSend: boolean
   /** Stop active sessions bound to a chat immediately when its whitelist permission is revoked. */
   stopSessionsOnRevoke: boolean

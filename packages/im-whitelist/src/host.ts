@@ -6,9 +6,11 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { h, type Bot, type ButtonEvent, type ChatRef, type Element, type MessageHandle, type Session } from '@deepseek-ai/cordis-plugin-im-core'
-import type {
-  ImActivity, ImActivityChange, ImApi, ImButtonEvent, ImChatKey, ImMessage, ImMessageEvent,
-  ImOutgoing, ImOutcome, ImSessionRecord,
+import {
+  ImError,
+  type ImActivity, type ImActivityChange, type ImApi, type ImButtonEvent, type ImChat, type ImChatKey,
+  type ImMessage, type ImMessageEvent, type ImOutcome, type ImPublishContext, type ImPublishResult,
+  type ImResolveChatRequest, type ImSessionRecord,
 } from '@deepseek-ai/dsh-im'
 import {
   WHITELIST_CARD_MARKERS, actorText, buildApprovalCard, buildApprovedNoticeCard,
@@ -296,9 +298,12 @@ export class ImWhitelistHost {
       this.ctx.on('im/activity', (activity: ImActivity, change: ImActivityChange) => {
         this.onActivity(activity, change)
       }),
-      this.ctx.on('im/before-send', async (outgoing: ImOutgoing, next: () => Promise<void>) => {
-        await this.handleBeforeSend(outgoing, next)
-      }),
+      this.ctx.on('im/resolve-chat', async (request: ImResolveChatRequest, next: () => Promise<ImChat>) => {
+        return await this.handleResolveChat(request, next)
+      }, { prepend: true }),
+      this.ctx.on('im/publish', async (req: ImPublishContext, next: () => Promise<ImPublishResult>) => {
+        return await this.handlePublish(req, next)
+      }, { prepend: true }),
     )
 
     this.ctx.inject(['imDispatch'], (scoped) => {
@@ -418,6 +423,26 @@ export class ImWhitelistHost {
     return false
   }
 
+  /**
+   * Whether `chat` is allowed by the whitelist, tracing child thread chats up to their enclosing parent chat.
+   * A whitelisted group automatically covers all its child thread chats; an un-whitelisted group blocks them.
+   */
+  isChatAllowed(chat: ImChat | ImChatKey): boolean {
+    if (typeof chat === 'string') {
+      if (this.isWhitelisted(chat)) return true
+      const info = this.im.chat?.(chat)
+      return info?.parent !== undefined && this.isWhitelisted(info.parent)
+    }
+    if (this.isWhitelisted(chat.key)) return true
+    const parent = chat.parent ?? this.im.chat?.(chat.key)?.parent
+    return parent !== undefined && this.isWhitelisted(parent)
+  }
+
+  /** Enclosing chat key for stats/session/approval aggregation (parent chat for thread chats, else `chatKey`). */
+  private enclosingChatKey(chatKey: ImChatKey): string {
+    return this.im.chat?.(chatKey)?.parent ?? chatKey
+  }
+
   isAdmin(userId: string): boolean {
     const id = normalizeUserId(userId)
     return id.length > 0 && this.admins.has(id)
@@ -464,7 +489,7 @@ export class ImWhitelistHost {
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  // Message gate (`im/message`) & outbound gate (`im/before-send`)
+  // Message gate (`im/message`) & outbound gates (`im/resolve-chat` + `im/publish`)
 
   async handleMessage(event: ImMessageEvent, next: () => Promise<ImOutcome>): Promise<ImOutcome> {
     await this.opened
@@ -474,33 +499,43 @@ export class ImWhitelistHost {
     const botId = message.chat.bot || splitKey(message.chat.key).bot
     await this.ensureDefaultWhitelistSeeded(botId)
 
-    const chatKey = message.chat.key
-    const chatType = asChatType(message.chat.ref.type)
+    // Normalize Thread Chats to their enclosing parent chat so approval, refusal cards, and stats operate on the group.
+    const parentKey = message.chat.parent
+    const parentChat = parentKey !== undefined ? this.im.chat?.(parentKey) : undefined
+    const targetChatKey = parentKey ?? message.chat.key
+    const targetChatId = parentChat?.ref.id
+      ?? (parentKey !== undefined ? splitKey(parentKey).id : message.chat.ref.id)
+    const targetChatType = parentKey !== undefined
+      ? asChatType(parentChat?.ref.type ?? message.chat.ref.parent?.type ?? 'group')
+      : asChatType(message.chat.ref.type)
+    const targetRefName = parentKey !== undefined
+      ? (parentChat?.ref.name ?? message.chat.ref.parent?.name)
+      : message.chat.ref.name
 
     // Passively learn user & chat display names.
     const senderPure = this.learnUserName(botId, message.sender.id, message.sender.name)
-    const passiveChatName = this.learnChatName(chatKey, chatType, message.chat.ref.name, senderPure)
+    const passiveChatName = this.learnChatName(targetChatKey, targetChatType, targetRefName, senderPure)
     if (passiveChatName !== undefined) {
-      const existingEntry = this.whitelist.get(chatKey)
+      const existingEntry = this.whitelist.get(targetChatKey)
       if (existingEntry !== undefined && (existingEntry.name !== passiveChatName || existingEntry.chatType === 'unknown')) {
         existingEntry.name = passiveChatName
-        if (existingEntry.chatType === 'unknown') existingEntry.chatType = chatType
+        if (existingEntry.chatType === 'unknown') existingEntry.chatType = targetChatType
         existingEntry.updatedAt = this.now()
-        this.queueWrite(d => d.table('whitelist').put(chatKey, existingEntry))
+        this.queueWrite(d => d.table('whitelist').put(targetChatKey, existingEntry))
       }
     }
 
     const triggered = this.isMessageTriggered(message)
 
     if (!this.config.enabled) {
-      if (this.isWhitelisted(chatKey)) {
-        this.recordWhitelistedMessage(chatKey, triggered, message.sender.id)
+      if (this.isChatAllowed(message.chat)) {
+        this.recordWhitelistedMessage(targetChatKey, triggered, message.sender.id)
       }
       return await next()
     }
 
-    if (this.isWhitelisted(chatKey)) {
-      this.recordWhitelistedMessage(chatKey, triggered, message.sender.id)
+    if (this.isChatAllowed(message.chat)) {
+      this.recordWhitelistedMessage(targetChatKey, triggered, message.sender.id)
       return await next()
     }
 
@@ -510,21 +545,21 @@ export class ImWhitelistHost {
     }
 
     // Non-whitelisted chat WAS triggered (group @bot / reply to bot, or DM): send status/request card.
-    this.recordBlockedTrigger(chatKey, message.sender.id)
+    this.recordBlockedTrigger(targetChatKey, message.sender.id)
 
     const now = this.now()
-    const lastSent = this.lastNoticeAt.get(chatKey) ?? 0
+    const lastSent = this.lastNoticeAt.get(targetChatKey) ?? 0
     if (this.config.noticeCooldownMs > 0 && now - lastSent < this.config.noticeCooldownMs) {
       return { kind: 'handled', by: 'im-whitelist' }
     }
-    this.lastNoticeAt.set(chatKey, now)
+    this.lastNoticeAt.set(targetChatKey, now)
 
     let resolvedSenderName = senderPure
     if (resolvedSenderName === undefined && message.sender.id && this.userNames()?.resolve !== undefined) {
       try {
         const lookedUp = await this.userNames()!.resolve!(botId, message.sender.id, {
-          chatKey,
-          chatType: message.chat.ref.type,
+          chatKey: targetChatKey,
+          chatType: parentChat?.ref.type ?? message.chat.ref.parent?.type ?? message.chat.ref.type,
           allowLive: true,
           timeoutMs: 1200,
         })
@@ -534,8 +569,8 @@ export class ImWhitelistHost {
       }
     }
 
-    const chatName = await this.resolveChatName(chatKey, botId, message.chat.ref.id, chatType, resolvedSenderName)
-    const pending = this.findPendingRequest(chatKey)
+    const chatName = await this.resolveChatName(targetChatKey, botId, targetChatId, targetChatType, resolvedSenderName)
+    const pending = this.findPendingRequest(targetChatKey)
     let card: Element<'message'>
     if (pending !== undefined) {
       if (chatName && pending.chatName !== chatName) {
@@ -552,15 +587,15 @@ export class ImWhitelistHost {
         pending,
       )
     } else {
-      const prev = this.findLatestRequest(chatKey)
+      const prev = this.findLatestRequest(targetChatKey)
       const previousStatus = prev?.status === 'rejected' || prev?.status === 'revoked' ? prev.status : undefined
       card = buildUnwhitelistedNoticeCard({
         agentName: this.config.agentName,
         approvalChatName: this.config.approvalChatName,
         noticeDescription: this.config.noticeDescription,
-        chatKey,
-        chatId: message.chat.ref.id,
-        chatType,
+        chatKey: targetChatKey,
+        chatId: targetChatId,
+        chatType: targetChatType,
         ...chatName ? { chatName } : {},
         ...previousStatus ? { previousStatus } : {},
       })
@@ -577,43 +612,58 @@ export class ImWhitelistHost {
       if (sentMsgId) {
         const loc: CardLocation = {
           botId,
-          chatKey,
+          chatKey: message.chat.key,
           chatId: message.chat.ref.id,
-          chatType,
+          chatType: targetChatType,
           messageId: sentMsgId,
           sentAt: now,
         }
-        this.latestNoticeByChat.set(chatKey, loc)
+        this.latestNoticeByChat.set(targetChatKey, loc)
         if (pending !== undefined) {
           this.appendNoticeCard(pending, loc)
           await this.persistRequest(pending)
         }
       }
     } catch (error) {
-      this.logger.warn('im-whitelist: failed to send refusal card to %s: %s', chatKey, String(error))
+      this.logger.warn('im-whitelist: failed to send refusal card to %s: %s', message.chat.key, String(error))
     }
 
     return { kind: 'handled', by: 'im-whitelist' }
   }
 
-  private async handleBeforeSend(outgoing: ImOutgoing, next: () => Promise<void>): Promise<void> {
-    if (!this.config.enabled || !this.config.blockSessionSend) {
-      await next()
-      return
-    }
-    // Session-less publications (such as our own whitelist cards and system notices) are always permitted.
-    if (outgoing.options.session === undefined) {
-      await next()
-      return
+  async handleResolveChat(request: ImResolveChatRequest, next: () => Promise<ImChat>): Promise<ImChat> {
+    const resolved = await next()
+    if (!this.config.enabled || !this.config.blockSessionSend || request.kind === 'read') {
+      return resolved
     }
     await this.opened
-    const botId = splitKey(outgoing.chat).bot
+    const botId = resolved.bot || splitKey(resolved.key).bot
     await this.ensureDefaultWhitelistSeeded(botId)
-    if (!this.isWhitelisted(outgoing.chat)) {
-      outgoing.drop = `会话 ${outgoing.chat} 不在 ${this.config.agentName} 白名单内`
-      return
+    if (!this.isChatAllowed(resolved)) {
+      throw new ImError('access', `会话 ${resolved.key} 不在 ${this.config.agentName} 白名单内`)
     }
-    await next()
+    return resolved
+  }
+
+  async handlePublish(req: ImPublishContext, next: () => Promise<ImPublishResult>): Promise<ImPublishResult> {
+    if (!this.config.enabled || !this.config.blockSessionSend) {
+      return await next()
+    }
+    // Session-less publications (such as our own whitelist cards and system notices) are always permitted.
+    if (req.options.session === undefined) {
+      return await next()
+    }
+    await this.opened
+    const botId = req.chatInfo.bot || splitKey(req.chat).bot
+    await this.ensureDefaultWhitelistSeeded(botId)
+    if (!this.isChatAllowed(req.chatInfo)) {
+      return {
+        status: 'failed',
+        dropped: true,
+        error: `会话 ${req.chat} 不在 ${this.config.agentName} 白名单内`,
+      }
+    }
+    return await next()
   }
 
   private isMessageTriggered(message: ImMessage): boolean {
@@ -719,12 +769,18 @@ export class ImWhitelistHost {
     if (parsed === undefined) return
 
     if (parsed.action === 'apply') {
-      const norm = normalizeChatKey(parsed.payload, click.botId)
-      if (!norm) {
+      const rawNorm = normalizeChatKey(parsed.payload, click.botId)
+      if (!rawNorm) {
         await respondToast('error', '无法识别当前会话标识，请重新 @机器人 触发')
         return
       }
-      await this.handleApplyClick(norm, click.chatType, click.messageId, actor, respondToast)
+      const rawImChat = this.im.chat?.(rawNorm.chatKey as ImChatKey)
+      const norm = (rawImChat?.parent !== undefined ? normalizeChatKey(rawImChat.parent, click.botId) : undefined) ?? rawNorm
+      const targetImChat = this.im.chat?.(norm.chatKey as ImChatKey)
+      const targetChatType: WhitelistChatType = click.chatType !== 'unknown' && norm.chatId === click.chatId
+        ? click.chatType
+        : asChatType(targetImChat?.ref.type ?? rawImChat?.ref.parent?.type ?? this.knownChatNames.get(norm.chatKey)?.type ?? 'group')
+      await this.handleApplyClick(norm, targetChatType, click.chatId, click.messageId, actor, respondToast)
       return
     }
 
@@ -743,7 +799,8 @@ export class ImWhitelistHost {
 
   private async handleApplyClick(
     target: { chatKey: string; botId: string; chatId: string },
-    clickedChatType: WhitelistChatType,
+    targetChatType: WhitelistChatType,
+    clickedChatId: string,
     clickedMessageId: string | undefined,
     applicant: ActorRef,
     respondToast: (type: 'info' | 'success' | 'warning' | 'error', content: string) => Promise<void>,
@@ -758,9 +815,9 @@ export class ImWhitelistHost {
       const clickedLoc: CardLocation | undefined = clickedMessageId
         ? {
             botId: target.botId,
-            chatKey: target.chatKey,
-            chatId: target.chatId,
-            chatType: clickedChatType,
+            chatKey: `${target.botId}|${clickedChatId}`,
+            chatId: clickedChatId,
+            chatType: targetChatType,
             messageId: clickedMessageId,
           }
         : undefined
@@ -810,12 +867,12 @@ export class ImWhitelistHost {
         return
       }
 
-      const cachedName = this.cachedChatName(target.chatKey, clickedChatType, applicant.name)
+      const cachedName = this.cachedChatName(target.chatKey, targetChatType, applicant.name)
       const chatName = cachedName ?? await this.resolveChatName(
         target.chatKey,
         target.botId,
         target.chatId,
-        clickedChatType,
+        targetChatType,
         applicant.name,
         800,
       )
@@ -834,7 +891,7 @@ export class ImWhitelistHost {
         chatKey: target.chatKey,
         botId: target.botId,
         chatId: target.chatId,
-        chatType: clickedChatType,
+        chatType: targetChatType,
         ...chatName ? { chatName } : {},
         applicant,
         requestedAt: now,
@@ -1344,17 +1401,14 @@ export class ImWhitelistHost {
     const tasks = tasksSvc?.list() ?? []
     const dispatchChats = dispatch?.chats ? await dispatch.chats() : []
 
-    // Index sessions & tasks by chatKey in one pass.
+    // Index sessions & tasks by enclosing chatKey in one pass.
     const sessionsByChat = new Map<string, ImSessionRecord[]>()
     for (const s of sessions) {
-      const seenChats = new Set<string>()
-      for (const b of s.bindings) {
-        if (seenChats.has(b.chat)) continue
-        seenChats.add(b.chat)
-        const list = sessionsByChat.get(b.chat)
-        if (list) list.push(s)
-        else sessionsByChat.set(b.chat, [s])
-      }
+      if (s.chat === undefined) continue
+      const ownerChat = this.enclosingChatKey(s.chat)
+      const list = sessionsByChat.get(ownerChat)
+      if (list) list.push(s)
+      else sessionsByChat.set(ownerChat, [s])
     }
     const tasksByChat = new Map<string, typeof tasks[number][]>()
     for (const t of tasks) {
@@ -1591,7 +1645,7 @@ export class ImWhitelistHost {
     const status = this.im.status?.()
     const allSessions = status?.sessions ?? this.im.sessions.list()
     const chatSessions = allSessions
-      .filter(s => s.bindings.some(b => b.chat === chatKey))
+      .filter(s => s.chat !== undefined && (s.chat === chatKey || this.im.chat?.(s.chat)?.parent === chatKey))
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
 
     const chatTasks = tasksSvc?.list({ chat: chatKey }) ?? []
@@ -1827,8 +1881,8 @@ export class ImWhitelistHost {
 
   private onActivity(activity: ImActivity, change: ImActivityChange): void {
     if (change !== 'end') return
-    const chatKey = activity.session.bindings.find(b => b.home)?.chat ?? activity.session.bindings[0]?.chat
-    if (!chatKey) return
+    if (activity.session.chat === undefined) return
+    const chatKey = this.enclosingChatKey(activity.session.chat)
     const now = this.now()
     const st = this.getOrCreateStats(chatKey, now)
     const bucket = this.getDailyBucket(st, now)
@@ -2025,7 +2079,9 @@ export class ImWhitelistHost {
 
   private async stopChatSessions(chatKey: string): Promise<void> {
     try {
-      const records = this.im.sessions.forChat(chatKey as ImChatKey)
+      const records = this.im.sessions.list().filter(
+        record => record.chat === chatKey || (record.chat !== undefined && this.im.chat?.(record.chat)?.parent === chatKey),
+      )
       await Promise.allSettled(records.map(r => this.im.sessions.stop(r.sessionId)))
     } catch (error) {
       this.logger.warn('im-whitelist: stopping sessions on revoke for %s failed: %s', chatKey, String(error))

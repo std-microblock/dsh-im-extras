@@ -130,9 +130,18 @@ test('the checks reject what the skill says is not allowed', async () => {
     'export default () => <message><input /><button onClick={() => {}}>x</button></message>',
     'export default () => <message><form name="f"><input name="a" type="date" /></form></message>',
     'export default () => <message><button variant="big" onClick={() => {}}>x</button></message>',
+    'export default () => <message><button data="order-chuanmeizi">就这个，付款</button></message>',
+    'export default () => <message><button>点我</button></message>',
+    'export default ({ d }: { d: boolean }) => <message><button disabled={d}>点我</button></message>',
   ]) {
     await assert.rejects(bundleCard({ inline: source, cwd: '/w' }, files, LIMITS), /does not type-check/, source)
   }
+  // A disabled visual label without onClick remains valid.
+  await bundleCard(
+    { inline: 'export default () => <message><button variant="text" disabled>1 / 5</button></message>', cwd: '/w' },
+    files,
+    LIMITS,
+  )
   // Nesting rules (a block inside a paragraph) are checked when the tree is validated.
   const nested = 'export default () => <message><p><small>x</small></p><button onClick={() => {}}>x</button></message>'
   const bundle = await bundleCard({ inline: nested, cwd: '/w' }, files, LIMITS)

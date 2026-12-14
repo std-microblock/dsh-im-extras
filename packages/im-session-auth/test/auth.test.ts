@@ -5,6 +5,7 @@ import type { CapabilityAcquireContext, CapabilityProvider } from '../src/api.ts
 import { applyTools } from '../src/tools.ts'
 
 const CHAT = 'lark:test|oc_1'
+const THREAD_CHAT = 'lark:test|omt_root1'
 
 function fakeHarness() {
   const listeners = new Map<string, { fn: (...args: any[]) => any; prepend?: boolean }[]>()
@@ -124,7 +125,7 @@ function fakeHarness() {
         return undefined
       },
       get: (id: string) => sessions.get(id),
-      forChat: (chat: string) => [...sessions.values()].filter(s => s.bindings?.some((b: any) => b.chat === chat)),
+      forChat: (chat: string) => [...sessions.values()].filter(s => s.chat === chat),
       trigger: (id: string) => triggers.get(id),
       deliver: async (session: string, delivery: any) => { deliveries.push({ session, delivery }) },
     },
@@ -170,10 +171,10 @@ function fakeHarness() {
 
 test('exclusivity, collaborator delegation by owner & collaborator, schedule-turn guard, and owner unkickable', async () => {
   const h = fakeHarness()
-  h.sessions.set('im-disp', { sessionId: 'im-disp', key: 'dispatch:main', owner: 'dispatch', bindings: [{ chat: CHAT, writable: false }] })
+  h.sessions.set('im-disp', { sessionId: 'im-disp', key: 'dispatch:main', owner: 'dispatch', chat: CHAT })
   h.sessions.set('im-task-1', {
     sessionId: 'im-task-1', key: 'task:1', owner: 'dispatch', parent: 'im-disp',
-    bindings: [{ chat: CHAT, writable: true, home: true, thread: 'om_root1' }],
+    chat: THREAD_CHAT,
     subagents: ['sub-1'],
   })
 
@@ -252,7 +253,7 @@ test('capability acquire (sync + async pending -> pushEvent + steer), revocation
   const h = fakeHarness()
   h.sessions.set('im-task-1', {
     sessionId: 'im-task-1', key: 'task:1', owner: 'dispatch', parent: 'im-disp',
-    bindings: [{ chat: CHAT, writable: true, home: true, thread: 'om_root1' }],
+    chat: THREAD_CHAT,
     subagents: ['sub-1'],
   })
 
@@ -307,7 +308,7 @@ test('capability acquire (sync + async pending -> pushEvent + steer), revocation
   assert.equal(rejected.ok, false)
 
   // Requester clicks -> pending + session claimed exclusive immediately
-  h.messages.set('lark:test|om_card1', { key: 'lark:test|om_card1', thread: { id: 'omt_card1' }, chat: { key: CHAT } })
+  h.messages.set('lark:test|om_card1', { key: 'lark:test|om_card1', chat: { key: THREAD_CHAT } })
   const grantReply = h.cardActions.get('auth:grant')!({
     cardId: 'card_1', session: 'im-task-1', chat: CHAT, message: 'lark:test|om_card1',
     requester: { id: 'ou_owner', name: '张三' },
@@ -367,7 +368,7 @@ test('slash command prepend guard, operatorUnlock, and restart settling pending 
   const h = fakeHarness()
   h.sessions.set('im-task-1', {
     sessionId: 'im-task-1', key: 'task:1', owner: 'dispatch', parent: 'im-disp',
-    bindings: [{ chat: CHAT, writable: true, home: true, thread: 'om_root1' }],
+    chat: THREAD_CHAT,
   })
 
   // Seed a pending grant from a crashed process before open().
@@ -395,12 +396,27 @@ test('slash command prepend guard, operatorUnlock, and restart settling pending 
   }, { prepend: true })
   h.ctx.on('im/message', (ev: any, next: any) => host.handleCommandMessage(ev, next), { prepend: true })
 
+  // Command in the parent group chat is isolated from the thread-chat exclusive session.
+  const parentCmdEvent = {
+    message: {
+      key: 'lark:test|om_parent_cmd',
+      chat: { key: CHAT, ref: { id: 'oc_1', type: 'group' } },
+      sender: { id: 'ou_stranger', name: '路人', self: false },
+      addressed: true,
+      command: { name: 'status', rawInput: '' },
+    },
+    reply: async () => {},
+  }
+  const parentOutcome = await h.runWaterfall('im/message', parentCmdEvent)
+  assert.equal(parentOutcome.by, 'session-commands')
+  assert.equal(downstreamCalled, true)
+  downstreamCalled = false
+
   const replies: any[] = []
   const strangerCmdEvent = {
     message: {
       key: 'lark:test|om_2',
-      chat: { key: CHAT },
-      thread: { id: 'om_root1' },
+      chat: { key: THREAD_CHAT, ref: { id: 'omt_root1', type: 'thread' } },
       sender: { id: 'ou_stranger', name: '路人', self: false },
       addressed: true,
       command: { name: 'stop', rawInput: '' },
@@ -411,6 +427,15 @@ test('slash command prepend guard, operatorUnlock, and restart settling pending 
   assert.equal(outcome1.by, 'im-session-auth')
   assert.equal(downstreamCalled, false)
   assert.equal(replies.length, 1)
+
+  // Non-stop command inside the exclusive thread chat is also blocked for strangers.
+  const strangerStatusInThread = {
+    ...strangerCmdEvent,
+    message: { ...strangerCmdEvent.message, key: 'lark:test|om_2b', command: { name: 'status', rawInput: '' } },
+  }
+  const outcome1b = await h.runWaterfall('im/message', strangerStatusInThread)
+  assert.equal(outcome1b.by, 'im-session-auth')
+  assert.equal(downstreamCalled, false)
 
   // Owner passes through to downstream command handler.
   const ownerCmdEvent = {
@@ -436,7 +461,7 @@ test('any non-requester can authorize by default using their own identity, and r
     key: 'task:1',
     owner: 'session-tasks',
     parent: 'im-router-1',
-    bindings: [{ chat: CHAT, writable: true, home: true, thread: 'om_root1' }],
+    chat: THREAD_CHAT,
   })
   const published: any[] = []
   h.ctx.get('imCards').publishInline = async (req: any) => {
@@ -461,16 +486,18 @@ test('any non-requester can authorize by default using their own identity, and r
   // Proactively request capabilities via requestCapabilities.
   const reqRes = await host.requestCapabilities({
     sessionId: 'im-task-1',
-    chat: CHAT,
+    chat: THREAD_CHAT as any,
     capabilities: ['feishu-project'],
     reason: '自动申请飞书项目权限',
     quote: 'lark:test|om_root1' as any,
-    thread: 'om_root1',
     requester: { id: 'ou_initiator', name: '发起人A' },
   })
   assert.equal(reqRes.ok, true)
   assert.equal(reqRes.ok && reqRes.cardId, 'card_auto_1')
   assert.equal(published.length, 1)
+  assert.equal(published[0].chat, THREAD_CHAT)
+  assert.equal('thread' in published[0], false)
+  assert.equal('grant' in published[0], false)
   assert.deepEqual(published[0].props.capabilities, ['feishu-project'])
   assert.equal(published[0].props.reason, '自动申请飞书项目权限')
 
@@ -521,7 +548,7 @@ test('requestCapabilities silently auto-grants when requester already has valid 
     key: 'task:2',
     owner: 'session-tasks',
     parent: 'im-router-1',
-    bindings: [{ chat: CHAT, writable: true, home: true, thread: 'om_root2' }],
+    chat: THREAD_CHAT,
   })
   const published: any[] = []
   h.ctx.get('imCards').publishInline = async (req: any) => {
@@ -592,7 +619,7 @@ test('provider.authorize rejects strangers before exclusivity, ownerOnly forbids
     key: 'task:1',
     owner: 'dispatch',
     parent: 'im-disp',
-    bindings: [{ chat: CHAT, writable: true, home: true }],
+    chat: CHAT,
     subagents: ['sub-1'],
   })
 
@@ -695,14 +722,14 @@ test('threadless chat slash commands: idle exclusive task does not block /help /
     sessionId: 'im-router',
     key: 'router:G1',
     owner: 'dispatch',
-    bindings: [{ chat: QQ_GROUP, writable: true, home: true }],
+    chat: QQ_GROUP,
   })
   h.sessions.set('im-task-1', {
     sessionId: 'im-task-1',
     key: 'task:1',
     owner: 'dispatch',
     parent: 'im-router',
-    bindings: [{ chat: QQ_GROUP, writable: true, home: true }],
+    chat: QQ_GROUP,
   })
 
   let taskStatus: 'running' | 'idle' = 'idle'
@@ -739,7 +766,7 @@ test('threadless chat slash commands: idle exclusive task does not block /help /
     const outcome = await h.runWaterfall('im/message', {
       message: {
         key: `qq:102077747|m_${name}_${senderId}_${Math.random()}`,
-        chat: { key: QQ_GROUP },
+        chat: { key: QQ_GROUP, ref: { id: 'group:G1', type: 'group' } },
         sender: { id: senderId, name: senderId, self: false },
         addressed: true,
         command: { name, rawInput: '' },

@@ -10,7 +10,7 @@
  */
 
 import {
-  homeBinding, messageRef,
+  messageRef,
   type BotLike, type ImActivityChange, type ImActivityLike, type ImServiceLike, type Logger, type MessageRefLike,
 } from './types.ts'
 
@@ -91,13 +91,13 @@ export class TriggerReactions {
       return
     }
     if (change !== 'start') return
-    const home = homeBinding(activity.session)
-    if (home === undefined || activity.trigger === undefined) return
+    if (activity.trigger === undefined) return
+    const chat = activity.session.chat ?? activity.trigger.chat.key
     const running = this.marked.get(activity.session.sessionId)
     if (running !== undefined && running.turn === activity.turn) return
     const mark: Mark = {
       sessionId: activity.session.sessionId,
-      chat: home.chat,
+      chat,
       message: messageRef(activity.trigger),
       turn: activity.turn,
       ended: false,

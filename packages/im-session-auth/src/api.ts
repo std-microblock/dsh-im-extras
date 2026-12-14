@@ -198,7 +198,6 @@ export interface RequestCapabilitiesInput {
   reason?: string
   title?: string
   quote?: ImMessageKey
-  thread?: string
   operationId?: string
   requester?: SessionUser
 }

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TOOL_NAMES } from '../src/index.ts'
 import { compileParameters, validate } from '../src/schema.ts'
-import { CHAT_KEY, FakeTools, OTHER_KEY, boot, quiet, type Harness } from './dispatch-fakes.ts'
+import { BOT, CHAT_KEY, FakeTools, OTHER_KEY, boot, quiet, threadChatOf, type Harness } from './dispatch-fakes.ts'
 
 const value = FakeTools.value
 
@@ -56,10 +56,13 @@ test('create_task starts a task from the message a request names, with the messa
   await conversation(harness)
   const main = harness.agent(harness.router().sessionId)
   const started = value(await harness.tools.call('create_task', { title: 'Read them', messages: ['#2'] }, main, 'start-one'))
-  assert.deepEqual(started, { id: 1, title: 'Read them', chat: CHAT_KEY, updatedAt: 1 })
+  const msg2 = harness.im.history.after(CHAT_KEY, 1, 1)[0]!
+  const expectedChat = `${CHAT_KEY}#${msg2.key.split('|')[1]}`
+  assert.deepEqual(started, { id: 1, title: 'Read them', chat: expectedChat, updatedAt: 1 })
   const input = harness.im.texts('task:1').join('\n')
   for (const text of ['the request', 'some context', 'more context', 'the last word']) assert.match(input, new RegExp(text))
   assert.equal(harness.tasks.starts[0]?.placement?.trigger?.seq, 2)
+  assert.equal(harness.tasks.starts[0]?.placement?.chat, expectedChat)
 
   // The same call replays the start.
   assert.deepEqual(value(await harness.tools.call('create_task', { title: 'Read them', messages: ['#2'] }, main, 'start-one')), started)
@@ -104,62 +107,69 @@ test('create_task answers the message that carried the request, not the bot post
   assert.match(brief, /建一个任务/)
 })
 
-test('a task handoff keeps its context in the trigger thread', async () => {
+test('create_task anchors the thread on the newest addressed message, not an earlier bare @bot ping', async () => {
+  const harness = boot()
+  await conversation(harness)
+  const main = harness.agent(harness.router().sessionId)
+  const ping = harness.im.store('@bot', { addressed: true })
+  const request = harness.im.store('@bot 改一下并发控制并开 MR', { addressed: true })
+  value(await harness.tools.call('create_task', {
+    title: '改并发控制', messages: [ping.key, request.key],
+  }, main, 'start-ping-then-request'))
+
+  // Both messages addressed the bot; the thread hangs off the one that actually carries the request.
+  assert.equal(harness.tasks.starts.at(-1)?.placement?.trigger?.key, request.key)
+  assert.equal(harness.tasks.get(1)?.chat, `${CHAT_KEY}#${request.key.split('|')[1]}`)
+  assert.equal(harness.tasks.get(1)?.meta?.triggerText, '@bot 改一下并发控制并开 MR')
+  const brief = harness.im.texts('task:1').join('\n')
+  assert.match(brief, /@bot 改一下并发控制并开 MR/)
+})
+
+test('a task handoff inside a Thread Chat uses its own clean timeline without cross-thread leakage', async () => {
   const harness = boot({ contextMessages: 2 })
   await conversation(harness)
-  harness.im.store('别的线程的闲聊', { thread: { id: 'omt-other' } })
-  harness.im.store('主时间线闲聊', {})
-  const request = harness.im.store('线程里的请求', { thread: { id: 'omt-mine' } })
-  const main = harness.agent(harness.router().sessionId)
-  value(await harness.tools.call('create_task', { title: 'Review', messages: [`#${request.seq}`] }, main))
+  const parentChat = harness.im.chat(CHAT_KEY)!
+  const otherThread = threadChatOf(parentChat, 'omt-other')
+  const myThread = threadChatOf(parentChat, 'omt-mine')
+  harness.im.store('别的线程的闲聊', { chat: otherThread })
+  harness.im.store('主时间线闲聊', { chat: parentChat })
+  const request = await harness.receive('线程里的请求', { chat: myThread })
+  const threadRouter = harness.agent(harness.router(myThread.key).sessionId)
+  value(await harness.tools.call('create_task', { title: 'Review', messages: [`#${request.seq}`] }, threadRouter))
   const brief = harness.im.texts('task:1').join('\n')
   assert.match(brief, /线程里的请求/)
   assert.doesNotMatch(brief, /别的线程的闲聊/)
   assert.doesNotMatch(brief, /主时间线闲聊/)
+  assert.equal(harness.tasks.get(1)?.chat, myThread.key)
 })
 
-test('a task handoff includes a stored message quoted by the request even outside contextMessages or its thread', async () => {
-  const harness = boot({ contextMessages: 1 })
+test('a task handoff inside a Thread Chat includes the parent rootMessage when quoted (ordered before thread messages)', async () => {
+  const harness = boot({ contextMessages: 2 })
   const rootPost = await harness.receive('很早的根消息内容', quiet({
     sender: { id: 'bot-user', name: 'Bot', isBot: true, self: true },
   }))
   await harness.receive('中间消息 1', quiet())
   await harness.receive('中间消息 2', quiet())
-  const request = await harness.receive('只回复这条根消息', {
-    thread: { id: 'omt-root' },
+  const threadChat = (await harness.im.threadChat(CHAT_KEY, rootPost.key))!
+  const fileInThread = await harness.receive('[文件 all_126_first_disposal.csv]', quiet({
+    chat: threadChat,
+    quote: { key: rootPost.key },
+  }))
+  const request = await harness.receive('@bot 只回复这条根消息并查一下文件', {
+    chat: threadChat,
     quote: { key: rootPost.key },
   })
-  const main = harness.agent(harness.router().sessionId)
+  const threadRouter = harness.agent(harness.router(threadChat.key).sessionId)
   const created = value(await harness.tools.call('create_task', {
-    title: 'Quoted root', chat: CHAT_KEY, messages: [`#${request.seq}`],
-  }, main))
+    title: 'Quoted root', chat: threadChat.key, messages: [`#${request.seq}`],
+  }, threadRouter))
   assert.equal(created.id, 1)
   const brief = harness.im.texts('task:1').join('\n')
   assert.match(brief, /很早的根消息内容/)
-  assert.match(brief, /只回复这条根消息/)
-  assert.ok(brief.indexOf('很早的根消息内容') < brief.indexOf('只回复这条根消息'))
-})
-
-test('a task handoff naming both a main-timeline root and a thread reply still includes prior messages in that thread', async () => {
-  const harness = boot({ contextMessages: 2 })
-  await harness.receive('无关的旧消息', quiet())
-  const rootPost = await harness.receive('.', {})
-  const fileInThread = await harness.receive('[文件 all_126_first_disposal.csv]', quiet({
-    thread: { id: 'omt-126' },
-    quote: { key: rootPost.key },
-  }))
-  const request = await harness.receive('@bot 找找这些用户中谁最早被封', {
-    thread: { id: 'omt-126' },
-    quote: { key: rootPost.key },
-  })
-  const main = harness.agent(harness.router().sessionId)
-  const created = value(await harness.tools.call('create_task', {
-    title: 'Thread file', chat: CHAT_KEY, messages: [`#${rootPost.seq}`, `#${request.seq}`],
-  }, main))
-  assert.equal(created.id, 1)
-  const brief = harness.im.texts('task:1').join('\n')
   assert.match(brief, /all_126_first_disposal\.csv/)
-  assert.match(brief, /找找这些用户中谁最早被封/)
+  assert.match(brief, /只回复这条根消息并查一下文件/)
+  // Parent rootMessage appears BEFORE thread messages even though its parent seq differs from thread seq.
+  assert.ok(brief.indexOf('很早的根消息内容') < brief.indexOf(fileInThread.text))
   assert.ok(brief.indexOf(fileInThread.text) < brief.indexOf(request.text))
 })
 
@@ -167,11 +177,11 @@ test('route_messages_to_task delivers named messages to a task, once each', asyn
   const harness = boot()
   await conversation(harness)
   const main = harness.agent(harness.router().sessionId)
-  value(await harness.tools.call('create_task', { title: 'Watch', messages: ['#1'] }, main))
+  const created = value(await harness.tools.call('create_task', { title: 'Watch', messages: ['#1'] }, main))
   const last = harness.im.history.after(CHAT_KEY, 3, 1)[0]!
   const routed = value(await harness.tools.call('route_messages_to_task', { id: 1, messages: [{ message: `#${last.seq}` }] }, main))
   assert.deepEqual(routed.messages, [{ seq: last.seq, from: 'User', time: 1000, text: last.text }])
-  assert.deepEqual(routed.task, { id: 1, title: 'Watch', chat: CHAT_KEY, updatedAt: 1 })
+  assert.deepEqual(routed.task, { id: 1, title: 'Watch', chat: created.chat, updatedAt: 1 })
   const before = harness.im.texts('task:1')
   assert.match(before.join('\n'), /the last word/)
   await harness.tools.call('route_messages_to_task', { id: 1, messages: [{ chat: CHAT_KEY, message: `#${last.seq}` }] }, main)
@@ -184,7 +194,7 @@ test('a refused task operation is a declared value', async () => {
   const main = harness.agent(harness.router().sessionId)
   const call = async (name: string, args: unknown) => value(await harness.tools.call(name, args, main))
   assert.deepEqual(await call('create_task', { title: 'T', chat: 'nowhere', messages: ['#1'] }), {
-    status: 'error', code: 'access', message: 'No chat nowhere has reached dispatch; use the chat key of the arriving context.',
+    status: 'error', code: 'access', message: 'Unknown chat nowhere.',
   })
   assert.deepEqual(await call('create_task', { title: 'T', messages: ['#99'] }),
     { status: 'error', code: 'access', message: `No message #99 is stored in chat ${CHAT_KEY}.` })
@@ -202,7 +212,7 @@ test('a refused task operation is a declared value', async () => {
   await harness.receive('elsewhere', quiet({ chatKey: OTHER_KEY }))
   const mismatch = await call('create_task', { title: 'T', chat: OTHER_KEY })
   assert.equal(mismatch.status, 'error')
-  assert.match(String(mismatch.message), new RegExp(`is stored in chat ${OTHER_KEY.replace('|', '\\|')}`))
+  assert.equal(mismatch.code, 'access')
 
   // A per-chat router knows its home chat even with no live trigger, and still asks which messages to run when none are named.
   harness.im.triggers.clear()
@@ -251,7 +261,12 @@ test('route rules and history search work through the tool calls', async () => {
   assert.equal(value(await harness.tools.call('remove_route_rule', { id: 1 }, worker)).id, 1)
   assert.deepEqual(value(await harness.tools.call('list_route_rules', {}, worker)), { rules: [] })
 
-  assert.deepEqual(value(await harness.tools.call('im_search', { match: 'im.at_me', pages: 1 }, worker)),
+  // Omitting `chat` searches the worker's Thread Chat; passing parent group `CHAT_KEY` is allowed via parent relaxation.
+  const threadChat = harness.im.chat(harness.tasks.get(1)!.chat)!
+  harness.im.store('thread note', { chat: threadChat })
+  assert.deepEqual(value(await harness.tools.call('im_search', { match: 'im.content.includes("thread")', pages: 1 }, worker)),
+    { scanned: 1, messages: [{ seq: 1, from: 'User', time: 1000, text: 'thread note' }] })
+  assert.deepEqual(value(await harness.tools.call('im_search', { match: 'im.at_me', pages: 1, chat: CHAT_KEY }, worker)),
     { scanned: 4, messages: [{ seq: 1, from: 'User', time: 1000, text: 'the request' }] })
   const page = value(await harness.tools.call('im_search', { match: 'true', pages: 1, chat: CHAT_KEY, cursor: '2' }, worker))
   assert.equal(page.scanned, 1)
@@ -266,7 +281,9 @@ test('router_reply, steer_task, list_tasks profiles, and query_chronicle work en
   const reply = value(await harness.tools.call('router_reply', { text: '你好，我在的 🙂' }, main))
   assert.equal(reply.status, 'confirmed')
   assert.equal(harness.im.sent.length, 1)
-  assert.match(JSON.stringify(harness.im.sent[0]?.content), /你好，我在的/)
+  assert.equal(harness.im.sent[0]?.via, 'sendMarkdown')
+  assert.equal(harness.im.sent[0]?.options?.session, main.session.id)
+  assert.match(String(harness.im.sent[0]?.text), /你好，我在的/)
 
   await harness.receive('@bot 帮忙查发版进度')
   const started = value(await harness.tools.call('create_task', { title: '发版进度', messages: ['#3'] }, main))

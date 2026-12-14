@@ -26,13 +26,17 @@ export interface PanelIm {
       generation: number
       createdAt: number
       lastActiveAt: number
-      bindings: readonly { chat: string; writable: boolean; home?: boolean; thread?: string }[]
+      chat?: string
     }[]
     pendingDeliveries: number
     pendingMessages: number
   }
-  chat?(key: string): unknown
-  readonly sessions: { stop?(target: string): Promise<boolean> }
+  chat?(key: string): { key?: string; parent?: string } | undefined
+  readonly sessions: {
+    get?(keyOrId: string): { key: string; sessionId: string } | undefined
+    stop?(target: string): Promise<boolean>
+    reset?(key: string, reason: string): Promise<string | undefined>
+  }
 }
 
 /** One task of `ctx.imTasks`. */
@@ -187,7 +191,12 @@ export async function snapshot(services: PanelServices, tabs: readonly ImPanelTa
   const dispatchTaskIds = new Set(dispatch?.tasks().map(task => task.id) ?? [])
   const knownChats = dispatch === undefined ? [] : await dispatch.chats()
   const names = new Map(knownChats.map(chat => [chat.chat, chat.name]))
-  const nameOf = (chat: string): string | undefined => names.get(chat) ?? dispatch?.chatInfo(chat)?.name
+  const nameOf = (chat: string): string | undefined => {
+    const direct = names.get(chat) ?? dispatch?.chatInfo(chat)?.name
+    if (direct !== undefined) return direct
+    const parent = im?.chat?.(chat)?.parent
+    return typeof parent === 'string' ? (names.get(parent) ?? dispatch?.chatInfo(parent)?.name) : undefined
+  }
 
   const taskList: ImPanelTask[] = (tasks?.list() ?? []).map((task) => {
     const entryAuth = authView(auth, task.session)
@@ -228,6 +237,8 @@ export async function snapshot(services: PanelServices, tabs: readonly ImPanelTa
     const role: ImPanelSession['role'] = dispatch?.isRouter(session.key) === true
       ? 'router'
       : workerSessions.has(session.sessionId) ? 'task' : 'other'
+    const chatInfo = session.chat === undefined ? undefined : im?.chat?.(session.chat)
+    const parentChat = typeof chatInfo?.parent === 'string' ? chatInfo.parent : undefined
     return {
       sessionId: session.sessionId,
       key: session.key,
@@ -239,12 +250,8 @@ export async function snapshot(services: PanelServices, tabs: readonly ImPanelTa
       generation: session.generation,
       createdAt: session.createdAt,
       lastActiveAt: session.lastActiveAt,
-      bindings: session.bindings.map(binding => ({
-        chat: binding.chat,
-        writable: binding.writable,
-        home: binding.home === true,
-        ...binding.thread === undefined ? {} : { thread: binding.thread },
-      })),
+      ...session.chat === undefined ? {} : { chat: session.chat },
+      ...parentChat === undefined ? {} : { parentChat },
       ...entryAuth === undefined ? {} : { auth: entryAuth },
     }
   }).sort((left, right) => right.lastActiveAt - left.lastActiveAt)
@@ -265,8 +272,11 @@ export async function snapshot(services: PanelServices, tabs: readonly ImPanelTa
     })
   }
   for (const session of sessions) {
-    for (const binding of session.bindings) {
-      if (!chats.has(binding.chat)) chats.set(binding.chat, { chat: binding.chat, platform: platformOf(binding.chat) })
+    if (session.chat !== undefined && !chats.has(session.chat)) {
+      chats.set(session.chat, { chat: session.chat, platform: platformOf(session.chat) })
+    }
+    if (session.parentChat !== undefined && !chats.has(session.parentChat)) {
+      chats.set(session.parentChat, { chat: session.parentChat, platform: platformOf(session.parentChat) })
     }
   }
 
@@ -274,7 +284,7 @@ export async function snapshot(services: PanelServices, tabs: readonly ImPanelTa
     ? undefined
     : {
         bots: status.bots.map(bot => ({ id: bot.id, platform: bot.platform, status: bot.status })),
-        chats: new Set(status.sessions.flatMap(session => session.bindings.map(binding => binding.chat))).size,
+        chats: new Set(status.sessions.flatMap(session => (session.chat === undefined ? [] : [session.chat]))).size,
         sources: status.sources.length,
         pendingDeliveries: status.pendingDeliveries,
         pendingMessages: status.pendingMessages,
@@ -364,6 +374,7 @@ export function commandOf(value: unknown): ImPanelCommand {
   switch (action) {
     case 'task-stop': return { action, id: number('id') }
     case 'session-stop': return { action, sessionId: text('sessionId') }
+    case 'session-reset': return { action, sessionId: text('sessionId') }
     case 'session-unlock': return { action, sessionId: text('sessionId') }
     case 'rule-add': {
       const note = optionalText(body, 'note')
@@ -443,6 +454,22 @@ export async function run(services: PanelServices, command: ImPanelCommand): Pro
       return stopped
         ? { ok: true, text: `已停止会话 ${command.sessionId}` }
         : { ok: false, text: '这个会话当前没有在跑的轮次' }
+    }
+    case 'session-reset': {
+      if (im?.sessions.reset === undefined) throw new Error('IM 主机不支持重置会话')
+      const record = im.sessions.get?.(command.sessionId)
+        ?? im.status?.().sessions.find(s => s.sessionId === command.sessionId || s.key === command.sessionId)
+      if (record === undefined) return { ok: false, text: `找不到会话 ${command.sessionId}` }
+      const replaced = await im.sessions.reset(record.key, 'im-panel:reset')
+      if (replaced === undefined) return { ok: false, text: `未能重置会话 ${record.key}` }
+      const next = im.sessions.get?.(record.key)?.sessionId
+        ?? im.status?.().sessions.find(s => s.key === record.key)?.sessionId
+      return {
+        ok: true,
+        text: next !== undefined && next !== replaced
+          ? `已重置会话 ${record.key}（新会话 ${next}）`
+          : `已重置会话 ${record.key}`,
+      }
     }
     case 'session-unlock': {
       if (auth === undefined) throw new Error('鉴权服务（dsh-im-session-auth）没有挂载')
