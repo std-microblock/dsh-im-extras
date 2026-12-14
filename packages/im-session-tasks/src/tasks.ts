@@ -95,6 +95,9 @@ export class ImTaskHost implements ImTasks {
   private readonly placers = new Map<string, ImTaskPlacer>()
   /** Serializes starts (one task table, one id sequence). */
   private chain: Promise<unknown> = Promise.resolve()
+  /** Background backfill of missing default `chat` on legacy hosted worker sessions. */
+  private backfill: Promise<void> | undefined
+  private disposed = false
   private readonly strings: SessionTaskStrings
 
   constructor(readonly ctx: Context, readonly im: ImApi, readonly config: SessionTasksConfig) {
@@ -103,13 +106,18 @@ export class ImTaskHost implements ImTasks {
 
   /** Open the `im_tasks` domain and load what an earlier process recorded. */
   async open(): Promise<void> {
+    this.disposed = false
     const domain = await this.ctx.storageDomain.open(imTasksDomain)
     this.domain = domain
     for (const [, record] of domain.table('tasks').entries()) this.records.set(record.session, record)
+    this.backfill = this.backfillSessionChats()
   }
 
   /** Finish the in-flight task operations and close the domain. */
   async dispose(): Promise<void> {
+    this.disposed = true
+    await this.backfill
+    this.backfill = undefined
     await this.chain
     const domain = this.domain
     this.domain = undefined
@@ -183,6 +191,7 @@ export class ImTaskHost implements ImTasks {
       updatedAt: Date.now(),
     }
     await this.save(updated)
+    await this.ensureSessionChat(updated)
     await this.im.sessions.deliver(task.session, {
       id: options.id ?? `task:${task.id}:msg:${seq}`,
       mode: 'steer',
@@ -289,6 +298,7 @@ export class ImTaskHost implements ImTasks {
     if (task === undefined) throw new ImError('access', `There is no task #${id}.`)
     if (messages.length === 0) throw new ImError('capacity', 'Deliver at least one message to a task.')
     const batch = dedupeMessages(messages)
+    await this.ensureSessionChat(task)
     try {
       await this.im.sessions.deliver(task.session, deliveryOf(batch, options?.header))
     } catch (error: unknown) {
@@ -430,6 +440,32 @@ export class ImTaskHost implements ImTasks {
   private domainOf(): ImTasksDomain {
     if (this.domain === undefined) throw new ImError('unavailable', 'The IM task store is not open.')
     return this.domain
+  }
+
+  /** Ensure a task's hosted worker session carries its default `chat` (heals pre-migration records in place). */
+  private async ensureSessionChat(task: TaskRecord): Promise<boolean> {
+    if (!task.chat) return false
+    const record = this.im.sessions.get(task.session) ?? this.im.sessions.get(`task:${task.id}`)
+    if (record === undefined || record.chat !== undefined) return false
+    await this.im.sessions.setChat(record.key, task.chat)
+    return true
+  }
+
+  /** Backfill missing default `chat` on legacy task worker sessions, newest tasks first, without blocking startup. */
+  private async backfillSessionChats(): Promise<void> {
+    const ordered = [...this.records.values()].sort((left, right) => right.id - left.id)
+    let healed = 0
+    for (const task of ordered) {
+      if (this.disposed) break
+      try {
+        if (await this.ensureSessionChat(task)) healed += 1
+      } catch (error: unknown) {
+        this.ctx.logger.warn('im-session-tasks: failed to backfill default chat on task #%d: %s', task.id, String(error))
+      }
+    }
+    if (healed > 0) {
+      this.ctx.logger.info('im-session-tasks: backfilled default chat on %d task session(s)', healed)
+    }
   }
 }
 

@@ -1048,3 +1048,34 @@ test('direct router wakes include <direct-notice> and turn-stopping nudges once 
 
   await harness.host.dispose()
 })
+
+test('backfills missing default chat on legacy router sessions on startup and on inbound delivery', async () => {
+  const harness = boot()
+  await harness.receive('hello')
+  const routerKey = harness.router().key
+  const chatKey = harness.router().chat!
+  assert.ok(chatKey)
+
+  // Simulate a pre-migration router record loaded without `chat`.
+  await harness.im.sessions.setChat!(routerKey, undefined)
+  assert.equal(harness.im.sessions.get(routerKey)?.chat, undefined)
+
+  // Inbound message heals it immediately via learn().
+  await harness.receive('wake again')
+  assert.equal(harness.im.sessions.get(routerKey)?.chat, chatKey)
+
+  // Clear again and simulate a cold restart: load() backfills it before handling traffic.
+  await harness.im.sessions.setChat!(routerKey, undefined)
+  assert.equal(harness.im.sessions.get(routerKey)?.chat, undefined)
+  await harness.host.dispose()
+  const restarted = new DispatchHost({
+    im: harness.im,
+    tasks: harness.tasks,
+    storage: harness.storage,
+    logger: harness.logger,
+    config: harness.config,
+  })
+  await restarted.whenReady()
+  assert.equal(harness.im.sessions.get(routerKey)?.chat, chatKey)
+  await restarted.dispose()
+})

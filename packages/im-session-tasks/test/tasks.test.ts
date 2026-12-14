@@ -114,6 +114,7 @@ function makeHarness(configPatch: Partial<SessionTasksConfig> = {}) {
   } as unknown as ImApi
 
   const ctx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
     storageDomain: {
       open: async () => domain,
     },
@@ -418,5 +419,33 @@ describe('ImTaskHost describe & shared router ownership', () => {
     assert.equal(env.deliveries.length, beforeFallback + 2)
     assert.equal(env.deliveries[beforeFallback]?.id, 'message:b1|m1')
     assert.equal(env.deliveries[beforeFallback + 1]?.id, 'message:b1|m2')
+  })
+
+  it('backfills missing default chat on legacy task worker sessions during open() and deliver()', async () => {
+    const env = makeHarness()
+    await env.open()
+    const router = await env.im.sessions.ensure({
+      key: 'dispatch:chat:c1',
+      owner: 'dispatch',
+      composition: COMP,
+      chat: 'c1' as ImChatKey,
+    })
+    const task = await env.host.start({ owner: router.sessionId, title: 'Legacy Worker', brief: 'Start' })
+    // Simulate a legacy worker record loaded without `chat`.
+    await env.im.sessions.setChat(task.session, undefined)
+    assert.equal(env.im.sessions.get(task.session)?.chat, undefined)
+
+    // Re-opening the host backfills missing worker chat from the stored task record.
+    await env.host.dispose()
+    await env.host.open()
+    await env.host.dispose()
+    assert.equal(env.im.sessions.get(task.session)?.chat, 'c1')
+
+    // Clearing again and delivering also heals synchronously before delivery.
+    await env.host.open()
+    await env.im.sessions.setChat(task.session, undefined)
+    await env.host.message(router.sessionId, task.id, 'continue')
+    assert.equal(env.im.sessions.get(task.session)?.chat, 'c1')
+    await env.host.dispose()
   })
 })

@@ -2224,13 +2224,39 @@ export class DispatchHost {
       { timeoutMs: this.config.ruleTimeoutMs, memoryBytes: this.config.ruleMemoryBytes })
     const store = dispatchStore(await this.storage.open(dispatchDomain))
     this.promptOverrides = store.settings.get('prompts')
+    let healed = 0
     for (const [chat, record] of store.chats.entries()) {
       this.chats.set(chat, record)
       const key = `${DISPATCHER_CHAT_PREFIX}${chat}`
       this.routerKeys.add(key)
-      if (this.im.sessions.get(key) === undefined) {
+      const existing = this.im.sessions.get(key)
+      if (existing === undefined) {
         await this.im.sessions.ensure(routerSpec(key, this.config, chat))
+      } else if (existing.chat !== chat) {
+        try {
+          await this.healRouterChat(key, chat)
+          healed += 1
+        } catch (error: unknown) {
+          this.logger.warn('im-dispatch: failed to backfill default chat on router %s: %s', key, String(error))
+        }
       }
+    }
+    for (const session of this.im.sessions.list?.({ owner: DISPATCHER_OWNER }) ?? []) {
+      if (!session.key.startsWith(DISPATCHER_CHAT_PREFIX)) continue
+      const chat = session.key.slice(DISPATCHER_CHAT_PREFIX.length)
+      if (!chat) continue
+      this.routerKeys.add(session.key)
+      if (session.chat !== chat) {
+        try {
+          await this.healRouterChat(session.key, chat)
+          healed += 1
+        } catch (error: unknown) {
+          this.logger.warn('im-dispatch: failed to backfill default chat on router %s: %s', session.key, String(error))
+        }
+      }
+    }
+    if (healed > 0) {
+      this.logger.info('im-dispatch: backfilled default chat on %d router session(s)', healed)
     }
     for (const [sessionId, record] of store.taskChats.entries()) {
       if (record.chats.length > 0) this.extraChats.set(sessionId, new Set(record.chats))
@@ -2291,8 +2317,17 @@ export class DispatchHost {
     this.routerKeys.add(key)
     this.lastRouterKey = key
     const existing = this.im.sessions.get(key)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) {
+      return existing.chat === chatKey ? existing : await this.healRouterChat(key, chatKey)
+    }
     return await this.im.sessions.ensure(routerSpec(key, this.config, chatKey))
+  }
+
+  private async healRouterChat(key: string, chat: string): Promise<ImHostedRecord> {
+    if (this.im.sessions.setChat !== undefined) {
+      return await this.im.sessions.setChat(key, chat)
+    }
+    return await this.im.sessions.ensure(routerSpec(key, this.config, chat))
   }
 
   private async probeChatName(chatKey: string, ref: ChatRefLike, notifyKey = chatKey): Promise<void> {
