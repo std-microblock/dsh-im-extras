@@ -8,7 +8,7 @@ import { h, normalize, type Element } from '@deepseek-ai/cordis-plugin-im-core'
 import type { ImChat, ImChatKey, ImPublishContext } from '@deepseek-ai/dsh-im'
 import { markdownApi } from '@deepseek-ai/dsh-im/src/markdown.ts'
 import {
-  apply, clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
+  apply, clearRefCache, parseGitRemoteWebUrl, resolveLocalImageSrc, resolveLocalRef, rewriteElementRefs,
   type RefRewriteOptions,
 } from '../src/index.ts'
 
@@ -56,6 +56,15 @@ function collectByType(node: Element, type: string, out: Element[] = []): Elemen
 function textOf(node: Element): string {
   if (node.type === 'text') return String((node.attrs as { content?: unknown }).content ?? '')
   return node.children.map(textOf).join('')
+}
+
+function expectedFileUrl(path: string): string {
+  const encode = (value: string) => value
+    .split('/')
+    .map(segment => /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment))
+    .join('/')
+  const slashed = path.replace(/\\/g, '/')
+  return /^[A-Za-z]:\//.test(slashed) ? `file:///${encode(slashed)}` : `file://${encode(slashed)}`
 }
 
 test('parseGitRemoteWebUrl strips credentials and supports HTTPS, SCP SSH, ssh://, GitHub & GitLab', () => {
@@ -145,7 +154,7 @@ test('rewriteElementRefs rewrites local repo <a> elements to GitHub/GitLab blob 
   }
 })
 
-test('rewrites public-root files to artifact URLs, degrades non-repo links (including nested code labels), and preserves code/pre/img/external URLs', () => {
+test('rewrites public-root files to artifact URLs, degrades non-repo links (including nested code labels), and normalizes local image src', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-art-'))
   try {
     clearRefCache()
@@ -214,6 +223,93 @@ test('rewrites public-root files to artifact URLs, degrades non-repo links (incl
     // Returns the exact same object reference when nothing changes.
     const pureExt = markdownApi.expand(h.markdown('Only [ext](https://example.com) and `code`')).content
     assert.equal(rewriteElementRefs(pureExt, options), pureExt)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('normalizes bare, relative, aliased, home and file image sources to usable URLs while leaving non-local sources untouched', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'im-file-refs-img-'))
+  try {
+    const workspaceRoot = join(tmp, 'work')
+    const publicRoot = join(tmp, 'published')
+    const agentHome = join(tmp, 'home')
+    mkdirSync(join(workspaceRoot, '2026-12-16'), { recursive: true })
+    mkdirSync(join(publicRoot, 'charts'), { recursive: true })
+    mkdirSync(join(agentHome, 'pics'), { recursive: true })
+
+    const options: RefRewriteOptions = {
+      workspaceRoot,
+      publicRoot,
+      workspaceAlias: '/srv/bot/workspace',
+      agentHome,
+      pageBaseUrl: 'https://bot.example.com/',
+    }
+    const chartAbs = join(workspaceRoot, '2026-12-16', 'slow query 图.png')
+    const artifactUrl = 'https://bot.example.com/agent-artifacts/charts/rate%201.png'
+
+    // Bare absolute, workspace-relative, aliased, home-relative and Windows drive paths.
+    assert.equal(resolveLocalImageSrc(chartAbs, options), expectedFileUrl(chartAbs))
+    assert.equal(resolveLocalImageSrc('2026-12-16/slow query 图.png', options), expectedFileUrl(chartAbs))
+    assert.equal(
+      resolveLocalImageSrc('/srv/bot/workspace/2026-12-16/slow query 图.png', options),
+      expectedFileUrl(chartAbs),
+    )
+    assert.equal(resolveLocalImageSrc('~/pics/a b.png', options), expectedFileUrl(join(agentHome, 'pics', 'a b.png')))
+    assert.equal(resolveLocalImageSrc('C:\\work\\a b.png', options), 'file:///C:/work/a%20b.png')
+    assert.equal(resolveLocalImageSrc('C:/work/图.png', options), `file:///C:/work/${encodeURIComponent('图')}.png`)
+
+    // Existing file: URLs are canonicalized without double-encoding.
+    assert.equal(resolveLocalImageSrc('file:///tmp/chart.png', options), 'file:///tmp/chart.png')
+    assert.equal(resolveLocalImageSrc('file:///tmp/a%20b.png', options), 'file:///tmp/a%20b.png')
+    assert.equal(resolveLocalImageSrc('file:///C:/work/a%20b.png', options), 'file:///C:/work/a%20b.png')
+
+    // Published artifacts use their public URL; other local paths fall through to file:.
+    assert.equal(
+      resolveLocalImageSrc(join(publicRoot, 'charts', 'rate 1.png'), options),
+      artifactUrl,
+    )
+    assert.equal(
+      resolveLocalImageSrc('public-root/charts/rate 1.png', options),
+      artifactUrl,
+    )
+    for (const src of [
+      'https://example.com/a.png?x=1',
+      '//cdn.example.com/a.png',
+      'data:image/png;base64,AAAA',
+      'base64://AAAA',
+      'satori:app/images/key',
+      '',
+    ]) {
+      assert.equal(resolveLocalImageSrc(src, options), undefined, src)
+    }
+
+    const md = [
+      '![chart](</home/agent/work/chart 1.png>)',
+      '![remote](https://example.com/x.png)',
+      '![inline](data:image/png;base64,AAAA)',
+      '![artifact](<public-root/charts/rate 1.png>)',
+      '![relative](2026-12-16/slow%20query%20%E5%9B%BE.png)',
+      '![already](file:///tmp/chart.png)',
+    ].join('\n\n')
+    const out = rewriteElementRefs(markdownApi.expand(h.markdown(md)).content, options)
+    assert.doesNotThrow(() => normalize(out))
+    const images = collectByType(out, 'img').map(el => ({
+      src: (el.attrs as { src: string }).src,
+      alt: (el.attrs as { alt?: string }).alt,
+    }))
+    assert.deepEqual(images, [
+      { src: 'file:///home/agent/work/chart%201.png', alt: 'chart' },
+      { src: 'https://example.com/x.png', alt: 'remote' },
+      { src: 'data:image/png;base64,AAAA', alt: 'inline' },
+      { src: artifactUrl, alt: 'artifact' },
+      { src: expectedFileUrl(chartAbs), alt: 'relative' },
+      { src: 'file:///tmp/chart.png', alt: 'already' },
+    ])
+
+    // External-only images keep the exact original tree reference.
+    const externalOnly = markdownApi.expand(h.markdown('![remote](https://example.com/x.png)')).content
+    assert.equal(rewriteElementRefs(externalOnly, options), externalOnly)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

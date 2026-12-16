@@ -7,7 +7,7 @@
 import Schema from '@deepseek-ai/schemastery'
 
 export interface Config {
-  /** Whether outbound local file link rewriting is active. */
+  /** Whether outbound local file link and image source rewriting is active. */
   enabled: boolean
   /** Absolute workspace root where agent relative paths resolve (defaults to process cwd). */
   workspaceRoot: string
@@ -25,7 +25,7 @@ export interface Config {
 
 export const Config: Schema<Config> = Schema.object({
   enabled: Schema.boolean().default(true)
-    .description('Rewrite local relative and file:// links in outbound IM messages.'),
+    .description('Rewrite local relative and file:// links and image sources in outbound IM messages.'),
   workspaceRoot: Schema.string().default('')
     .description('Absolute workspace root where relative links resolve (defaults to process cwd).'),
   workspaceAlias: Schema.string().default('')

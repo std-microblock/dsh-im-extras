@@ -1,10 +1,11 @@
 /**
  * `dsh-im-file-refs` — Outbound local file reference rewriter for `dsh-im`.
  *
- * Hooks `im/publish` so local relative paths and `file://` links inside `<a>` elements emitted
- * by coding agents (across single sends AND every streaming update/close frame) become clickable
- * artifact URLs, GitHub/GitLab blob/tree URLs pinned to remote commit SHAs, or clean inline code
- * instead of broken links in IM chats.
+ * Hooks `im/publish` so local paths inside `<a>` links and `<img>` sources emitted by coding
+ * agents (across single sends AND every streaming update/close frame) become usable IM URLs:
+ * clickable artifact URLs, GitHub/GitLab blob/tree URLs pinned to remote commit SHAs, clean
+ * inline code, or local image sources normalized to artifact / `file:` URLs instead of broken
+ * links or unreadable bare paths in IM chats.
  *
  * @module dsh-im-file-refs
  */
@@ -14,13 +15,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-im'
 import { Config } from './config.ts'
 import {
-  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
+  clearRefCache, parseGitRemoteWebUrl, resolveLocalImageSrc, resolveLocalRef, rewriteElementRefs,
   type GitRemoteWeb, type RefRewriteOptions,
 } from './refs.ts'
 
 export { Config }
 export {
-  clearRefCache, parseGitRemoteWebUrl, resolveLocalRef, rewriteElementRefs,
+  clearRefCache, parseGitRemoteWebUrl, resolveLocalImageSrc, resolveLocalRef, rewriteElementRefs,
   type GitRemoteWeb, type RefRewriteOptions,
 }
 

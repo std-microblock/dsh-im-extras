@@ -18,14 +18,18 @@
  * 3. Anything else → degraded to an inline `<code>` element so the chat never
  *    renders a broken link.
  *
- * External URLs, anchors, `<img>`, `<code>`, `<pre>`, and all other elements are
- * left untouched.
+ * Local `<img>` sources (bare absolute/relative paths, `~/` paths, or `file://`
+ * URLs) are normalized to a published artifact URL when under `public-root/`,
+ * otherwise to a `file://` URL the IM transport reads through the mounted
+ * execution environment (`im-file-via-fs`). External URLs, inline `data:` /
+ * `base64:` sources, internal `satori:` URLs, anchors, `<code>`, `<pre>`, and
+ * all other elements are left untouched.
  *
  * @module dsh-im-file-refs/refs
  */
 
 import { readFileSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
 
 const DEFAULT_ARTIFACTS_PREFIX = '/agent-artifacts'
@@ -503,12 +507,146 @@ export function resolveLocalRef(
 }
 
 /**
+ * Normalize an agent-side path with POSIX separators. The harness may run on
+ * Windows while the mounted execution environment uses POSIX paths, so image
+ * URLs must not depend on the harness host's path resolution rules.
+ */
+function normalizeAgentPath(path: string): string {
+  const slashed = path.replace(/\\/g, '/')
+  if (slashed.startsWith('//')) {
+    const rest = posix.normalize(slashed.slice(2)).replace(/^\/+/, '')
+    return `//${rest}`
+  }
+  const normalized = posix.normalize(slashed)
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
+}
+
+/** Whether `path` is absolute in the agent environment (POSIX root or a Windows drive). */
+function isAgentAbsolute(path: string): boolean {
+  return path.startsWith('/') || /^[A-Za-z]:\//.test(path)
+}
+
+/** Map an image path (absolute, workspace-relative, aliased, or `~/`) to its canonical agent-side path. */
+function resolveAgentPath(filePath: string, options: RefRewriteOptions): string {
+  const workspaceRoot = normalizeAgentPath(options.workspaceRoot)
+  let normalized = filePath.replace(/\\/g, '/')
+
+  if (options.workspaceAlias) {
+    const alias = normalizeAgentPath(options.workspaceAlias)
+    if (normalized === alias) return workspaceRoot
+    if (normalized.startsWith(`${alias}/`)) {
+      return normalizeAgentPath(`${workspaceRoot}/${normalized.slice(alias.length + 1)}`)
+    }
+  }
+
+  if (normalized === '~' || normalized.startsWith('~/')) {
+    const home = normalizeAgentPath(
+      options.agentHome
+      ?? (basename(workspaceRoot) === 'work' ? dirname(workspaceRoot) : workspaceRoot),
+    )
+    const rest = normalized === '~' ? '' : normalized.slice(2)
+    return normalizeAgentPath(`${home}/${rest}`)
+  }
+
+  if (isAgentAbsolute(normalized)) return normalizeAgentPath(normalized)
+  return normalizeAgentPath(`${workspaceRoot}/${normalized}`)
+}
+
+/** Path relative to `root` using POSIX separators; `undefined` when `candidate` is outside `root`. */
+function relativeInsideAgentPath(root: string, candidate: string): string | undefined {
+  const normalizedRoot = normalizeAgentPath(root)
+  const normalizedCandidate = normalizeAgentPath(candidate)
+  if (normalizedRoot === normalizedCandidate) return ''
+  const prefix = `${normalizedRoot}/`
+  const win = /^[A-Za-z]:\//.test(normalizedRoot)
+  const inside = win
+    ? normalizedCandidate.toLowerCase().startsWith(prefix.toLowerCase())
+    : normalizedCandidate.startsWith(prefix)
+  return inside ? normalizedCandidate.slice(prefix.length) : undefined
+}
+
+/** Percent-encode each segment of an agent-side path for a `file:` URL, keeping a Windows drive prefix. */
+function encodeAgentPath(path: string): string {
+  return path
+    .split('/')
+    .map(segment => /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment))
+    .join('/')
+}
+
+/** Render a canonical absolute agent-side path as a `file:` URL. */
+function agentFileUrl(path: string): string {
+  const normalized = normalizeAgentPath(path)
+  if (/^[A-Za-z]:\//.test(normalized)) return `file:///${encodeAgentPath(normalized)}`
+  if (normalized.startsWith('//')) {
+    const rest = normalized.slice(2)
+    const slash = rest.indexOf('/')
+    if (slash !== -1) {
+      const host = rest.slice(0, slash)
+      const pathname = rest.slice(slash + 1)
+      const encodedHost = host.split('.').map(encodeURIComponent).join('.')
+      return `file://${encodedHost}/${encodeAgentPath(pathname)}`
+    }
+    return `file://${encodeURIComponent(rest)}`
+  }
+  return `file://${encodeAgentPath(normalized.startsWith('/') ? normalized : `/${normalized}`)}`
+}
+
+/**
+ * Normalize one local `<img>` source so the IM transport can fetch it:
+ * - A published artifact under `public-root/` (with a public `pageBaseUrl`) → artifact URL.
+ * - Any other bare local path, `~/` path, workspace alias, or `file://` URL → canonical `file:` URL.
+ * - External URLs (`http(s)`, protocol-relative), inline `data:` / `base64:`, and internal
+ *   `satori:` URLs → `undefined` (left untouched).
+ *
+ * @param rawSrc - the image `src` as emitted by the outbound element tree.
+ * @param options - workspace and artifact mapping options.
+ * @returns the rewritten source, or `undefined` when the source must stay as is.
+ */
+export function resolveLocalImageSrc(rawSrc: string, options: RefRewriteOptions): string | undefined {
+  const trimmed = rawSrc.trim()
+  const unwrapped = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1).trim() : trimmed
+  if (isExternalHref(unwrapped)) return undefined
+
+  let target = unwrapped
+  const hashIndex = target.indexOf('#')
+  if (hashIndex !== -1) target = target.slice(0, hashIndex)
+  const queryIndex = target.indexOf('?')
+  if (queryIndex !== -1) target = target.slice(0, queryIndex)
+  if (/^file:\/\//i.test(target)) {
+    target = target.replace(/^file:\/\//i, '')
+    // `file:///C:/...` and `file://C:/...` both name the drive path `C:/...`.
+    if (/^\/[a-zA-Z]:\//.test(target)) target = target.slice(1)
+  }
+  target = safeDecode(target)
+  if (target.trim() === '') return undefined
+
+  const absPath = resolveAgentPath(target, options)
+  const baseUrl = options.pageBaseUrl?.replace(/\/+$/, '') ?? ''
+  const artifactsPrefix = (options.artifactsPrefix ?? DEFAULT_ARTIFACTS_PREFIX).replace(/\/+$/, '')
+  if (baseUrl !== '') {
+    const workspaceRoot = normalizeAgentPath(options.workspaceRoot)
+    const artifactRoots = [
+      ...(options.publicRoot ? [options.publicRoot] : []),
+      `${workspaceRoot}/public-root`,
+    ]
+    for (const root of artifactRoots) {
+      const rel = relativeInsideAgentPath(root, absPath)
+      if (rel !== undefined && rel !== '') {
+        return `${baseUrl}${artifactsPrefix}/${encodePathSegments(rel)}`
+      }
+    }
+  }
+  return agentFileUrl(absPath)
+}
+
+/**
  * Recursively rewrite local file `<a>` elements inside a normalized Satori `<message>` tree
  * (as delivered by `im/publish`, which never contains `<markdown>` nodes).
  *
  * - Resolvable local `<a>` links have their `href` replaced with an artifact URL or GitHub/GitLab blob/tree URL.
  * - Unresolvable local `<a>` links degrade to `{ type: 'code', attrs: {}, children }` so chats never show dead links.
- * - External URLs, `<img>`, `<pre>`, `<code>`, and all other elements are left untouched.
+ * - Local `<img>` `src` values become artifact URLs (published files) or canonical `file:` URLs (other local paths).
+ * - External URLs, inline `data:` / `base64:` sources, `<pre>`, `<code>`, and all other elements are left untouched.
  * - Returns the original `root` reference unchanged when no node was rewritten.
  */
 export function rewriteElementRefs(root: Element<'message'>, options: RefRewriteOptions): Element<'message'> {
@@ -516,8 +654,19 @@ export function rewriteElementRefs(root: Element<'message'>, options: RefRewrite
 }
 
 function rewriteElement(node: Element, options: RefRewriteOptions): Element {
-  if (node.type === 'pre' || node.type === 'code' || node.type === 'img') {
+  if (node.type === 'pre' || node.type === 'code') {
     return node
+  }
+
+  if (node.type === 'img') {
+    const src = (node.attrs as { src?: unknown }).src
+    if (typeof src !== 'string') return node
+    const resolved = resolveLocalImageSrc(src, options)
+    if (resolved === undefined || resolved === src) return node
+    return {
+      ...node,
+      attrs: { ...node.attrs, src: resolved },
+    } as Element
   }
 
   if (node.type === 'a') {
