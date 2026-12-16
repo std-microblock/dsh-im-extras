@@ -1,6 +1,6 @@
 ---
 name: im-card
-description: Interactive IM cards (Lark, QQ) — quick replies, confirmations, forms, polls, live status, written as TSX
+description: Interactive IM cards (Lark, QQ) — use them proactively for quick replies, choices, confirmations, forms, polls, checklists, wizards and live status, written as TSX
 ---
 # Interactive IM cards (im-card)
 
@@ -10,9 +10,12 @@ survives bot restarts. Cards are **type-checked** (strict) before anything is se
 attribute value, a wrong prop or a misused hook is a type error with `file:line:col`, returned to you, and nothing
 reaches the chat. Call `im_card_types` to get the exact type definitions (`dsh:card` and every JSX element) as a file.
 
-**Use a card** when people should *act* on the message: vote, pick options, confirm an action, tick a checklist,
-page through a long list, watch a live status. **Use plain text** (a normal markdown answer) for anything that is
-only read. Never use a card as decoration. UI strings are Chinese (users are Chinese).
+**Reach for a card by default** whenever the reader should *act* on the message or could take a next step: ask a
+question, choose an option, confirm an action, fill in parameters, vote, tick a checklist, page through a long list,
+watch a live status, or continue with one click after your answer. If you are about to end a reply with "要不要…？"
+or "你想选哪个？" in plain text, turn it into a `<PromptChoices>` / `<PromptForm>` card instead. **Use plain text**
+(a normal markdown answer) for anything that is only read, and never use a card as decoration. UI strings are
+Chinese (users are Chinese).
 
 ## Quick replies: the presets (no import, no definition)
 
