@@ -395,8 +395,6 @@ export interface SessionTitleSnapshotLike {
 export interface SessionTitleServiceLike {
   get(session: LiveSessionLike): SessionTitleSnapshotLike | undefined
   rename(session: LiveSessionLike, title: string): SessionTitleSnapshotLike
-  /** Exact text `rename` would accept for one candidate title, including the service's UTF-8 byte budget. */
-  normalizeTitle(title: string): string
 }
 
 /** Structural slice of `ctx.sessions` (`@deepseek-ai/dsh-session`). */

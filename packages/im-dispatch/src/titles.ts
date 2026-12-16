@@ -15,6 +15,7 @@ import type {
 } from './types.ts'
 import { DISPATCHER_CHAT_PREFIX, DISPATCHER_KEY, DISPATCHER_TOPIC_PREFIX } from './api.ts'
 import { splitKey } from './im.ts'
+import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title'
 
 /** Known metadata about one admitted chat used for formatting session titles. */
 export interface ChatTitleInfo {
@@ -39,6 +40,9 @@ export interface SessionTitleSynchronizerOptions {
 }
 
 const AUTO_TITLE_RE = /^(\[(?:群路由|私聊|话题路由|全局路由[^\]]*)\]\s|#\d+\s)/u
+
+/** The base bundle's `session-title` `maxTitleBytes`; normalized titles must match what `rename()` stores. */
+const TITLE_MAX_BYTES = 80
 
 /** Shorten long opaque platform chat/thread identifiers for display (`chat_0a1b2c…9f8e`). */
 export function shortPlatformId(id: string): string {
@@ -177,7 +181,7 @@ export class SessionTitleSynchronizer {
     const titles = this.deps.sessionTitle()
     const live = store?.get(sessionId)
     if (store === undefined || titles === undefined || live === undefined) return false
-    const desired = titles.normalizeTitle(candidate)
+    const desired = normalizeSessionTitle(candidate, TITLE_MAX_BYTES)
 
     try {
       const current = titles.get(live)?.title
@@ -255,7 +259,7 @@ export class SessionTitleSynchronizer {
     const imSessions = this.deps.im.sessions
     const titles = this.deps.sessionTitle()
     if (query === undefined || imSessions.agent === undefined || titles === undefined) return false
-    const desired = titles.normalizeTitle(candidate)
+    const desired = normalizeSessionTitle(candidate, TITLE_MAX_BYTES)
 
     let existingTitle: string | undefined
     let existsOnDisk = false

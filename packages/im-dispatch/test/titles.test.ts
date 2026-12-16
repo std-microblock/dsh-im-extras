@@ -59,7 +59,6 @@ class FakeSessionInfra {
       }
       return undefined
     },
-    normalizeTitle: title => this.normalizeTitle(title),
     rename: (session, title) => {
       if (this.inSynchronousAnnouncement) {
         throw new Error(`session "${session.id}" is read-only during session/created announcement`)
