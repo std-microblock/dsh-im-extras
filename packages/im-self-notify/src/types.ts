@@ -78,6 +78,8 @@ export interface ImDeliveryLike {
   trigger?: ImStoredMessage
   media?: boolean
   header?: string
+  /** Source stamped on the admitted message; omitted keeps the IM host's chat-relay default. */
+  source?: { kind: string; form?: string; summary?: string }
 }
 
 export interface ImSendOptionsLike {

@@ -1035,6 +1035,57 @@ test('applySummary unsilences on external user/message events only and no_output
   assert.doesNotMatch(textOf(sent[0]), /静默前/)
 })
 
+test('applySummary keeps no_output silencing when automated inputs steer the turn', async () => {
+  const listeners = new Map<string, ((...args: any[]) => any)[]>()
+  const registeredTools = new Map<string, any>()
+  let registeredRenderer: any
+  const ctx: any = {
+    logger: { info() {}, warn() {}, error() {} },
+    get: () => undefined,
+    im: {
+      markdown: markdownApi,
+      chat: () => undefined,
+      outputs: { register: (r: any) => { registeredRenderer = r; return () => {} } },
+      sessions: {
+        get: (id: string) => id === SESSION ? { sessionId: SESSION, chat: CHAT } : undefined,
+        stop: async () => {},
+      },
+    },
+    on: (name: string, fn: any) => {
+      listeners.set(name, [...listeners.get(name) ?? [], fn])
+      return () => {}
+    },
+    inject: (deps: string[], fn: (scoped: any) => void) => {
+      if (deps.includes('tools')) {
+        fn({
+          effect: (run: () => any) => { run(); return () => {} },
+          tools: { register: (def: any) => { registeredTools.set(def.name, def); return () => {} } },
+        })
+      }
+      return () => {}
+    },
+    effect: (fn: () => any) => { fn(); return () => {} },
+    waterfall: (_name: string, _msg: any, next: () => any) => next(),
+  }
+
+  applySummary(ctx, config({ firstOutput: 'first-tool' }))
+  const { io, sent } = sink()
+  const turn = registeredRenderer.begin(activity([]), io)
+  turn.update(activity([text('静默前'), tool(NO_OUTPUT_TOOL)]), 'tool')
+  const result = await registeredTools.get(NO_OUTPUT_TOOL).execute({}, { agent: { session: { id: SESSION } } })
+  assert.equal(result.status, 'silent')
+
+  // The update arrived through a self-notify watcher steering an already-running, explicitly silent turn.
+  for (const sourceKind of ['self-notify', 'schedule', 'agent-message']) {
+    for (const fn of listeners.get('session/event') ?? []) {
+      fn({ id: SESSION }, { type: 'user/message', data: { role: 'user', content: [], source: { kind: sourceKind } } })
+    }
+  }
+
+  await turn.end(activity([text('静默前'), tool(NO_OUTPUT_TOOL), text('自动更新后的草稿')], 'done'))
+  assert.deepEqual(sent, [])
+})
+
 test('a streaming-message contributor can claim the stop control and relocate it inside a details panel', async () => {
   const before = new SummaryRenderer(config(), undefined, undefined, (message, next) => {
     const stop = message.claimStop?.()

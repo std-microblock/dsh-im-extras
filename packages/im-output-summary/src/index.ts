@@ -68,8 +68,12 @@ export const name = 'output-summary'
 /** The IM host whose renderer registry this plugin registers into, and the services the progress summaries use. */
 export const inject = ['im', 'llm', 'sessions']
 
-/** External `user/message` source kinds that start fresh user-facing work and re-enable a `no_output`-silenced turn. */
-const UNSILENCE_SOURCES = new Set(['im', 'user', 'schedule', 'self-notify', 'agent-message'])
+/**
+ * Human-originated `user/message` source kinds that start fresh user-facing work and re-enable a `no_output`-silenced
+ * turn. Automated wakes/steers (`schedule`, `self-notify`, `agent-message`) must not reopen output the turn explicitly
+ * silenced: a watcher updating a background task is not a person waiting for a reply in the chat.
+ */
+const UNSILENCE_SOURCES = new Set(['im', 'user'])
 
 /**
  * Register the summary renderer, its progress summarizer and the `no_output` tool.
@@ -103,8 +107,9 @@ export function apply(ctx: Context, config: SummaryConfig): void {
   ctx.on('im/streaming-refresh', (sessionId) => {
     renderer.refresh(sessionId)
   })
-  // If a fresh external input (such as a steered IM message) enters an already-silenced turn mid-flight, re-enable
-  // output so the new request's answer is not silently swallowed by an earlier `no_output` call.
+  // If fresh human input (a steered IM or GUI user message) enters an already-silenced turn mid-flight, re-enable
+  // output so the new request's answer is not silently swallowed by an earlier `no_output` call. Automated deliveries
+  // (self-notify steering a task, scheduled injections, agent messages) keep the turn silent.
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'user/message') return
     const kind = event.data.source?.kind

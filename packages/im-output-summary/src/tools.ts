@@ -33,8 +33,9 @@ export const GUIDANCE = [
   '# Staying silent (no_output)',
   '',
   'Every turn of this session publishes one message in the chat by itself: the card that opens at its first tool call,',
-  'then your answer. `no_output` turns that off for all remaining steps of the turn — unless a new incoming message',
-  'arrives mid-turn and re-enables output for that new message.',
+  'then your answer. `no_output` turns that off for all remaining steps of the turn — unless a new message from a',
+  'person arrives mid-turn and re-enables output for that message. Automated task updates, scheduled injections and',
+  'agent messages do not re-enable output.',
   '',
   'The rule is about ordering, not about the work: a turn that should leave the chat untouched makes `no_output` its',
   '**first tool call**. Alone, or in the same batch as the turn\'s other first calls — both are fine, as long as it is',
@@ -47,8 +48,9 @@ export const GUIDANCE = [
 ].join('\n')
 
 /** Reminder returned by `no_output` so the model does not assume later text in the same turn will still be published. */
-const SILENT_NOTE = 'Automatic chat output is disabled for all remaining steps of this turn unless a new incoming '
-  + 'message arrives. Any text you write will not be sent to the chat; use im_send or im_send_card if you still need to speak.'
+const SILENT_NOTE = 'Automatic chat output is disabled for all remaining steps of this turn unless a new message '
+  + 'from a person arrives mid-turn. Automated task updates do not re-enable output. Any text you write will not be '
+  + 'sent to the chat; use im_send or im_send_card if you still need to speak.'
 
 /** A refused call, as the tool reports it. */
 const errorValue = {
@@ -97,8 +99,9 @@ function render(_args: unknown, value: unknown): ContentBlock[] {
 export function applyNoOutputTool(ctx: Context, im: ImApi, renderer: SummaryRenderer): () => void {
   return ctx.tools.register(defineTool({
     name: NO_OUTPUT_TOOL,
-    description: 'Publish nothing for the rest of this turn: no card, no answer (unless a new incoming message arrives '
-      + 'mid-turn and re-enables output for it). The turn\'s first tool call is what opens the card, so a turn that '
+    description: 'Publish nothing for the rest of this turn: no card, no answer (unless a new message from a person '
+      + 'arrives mid-turn and re-enables output for it; automated task updates do not). The turn\'s first tool call '
+      + 'is what opens the card, so a turn that '
       + 'must stay out of the chat makes no_output that first call — alone, or in the same batch as the turn\'s other '
       + 'first calls, but never behind them. Called later it still withdraws the card the turn already showed, but the '
       + 'chat saw it appear and disappear. A turn with an answer to give never calls it: publish that with im_send or '

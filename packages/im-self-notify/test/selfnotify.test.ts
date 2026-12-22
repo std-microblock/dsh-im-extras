@@ -984,6 +984,7 @@ test('upsertSession creates a keyed task session in a thread chat with prompt an
   assert.equal(lastDelivery.sessionId, created.session)
   assert.equal(lastDelivery.delivery.mode, 'steer')
   assert.equal((lastDelivery.delivery.content[0] as { text: string }).text, 'CPU spiked to 98%')
+  assert.deepEqual(lastDelivery.delivery.source, { kind: 'self-notify', form: 'notice', summary: 'CPU spiked to 98%' })
 
   // Third call with only `prompt` (no `message`/`text`) -> steers `prompt` as fallback.
   const steeredFallback = upsertReceipt(await service.upsertSession({

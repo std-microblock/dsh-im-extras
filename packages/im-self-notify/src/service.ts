@@ -736,10 +736,12 @@ export class SelfNotify {
 
       try {
         if (im.sessions.deliver !== undefined) {
+          const summary = boundContextSummary(request.summary?.trim() || firstLine(steerText))
           await im.sessions.deliver(sessionId, {
             id: deliveryId,
             mode: 'steer',
             content: [{ type: 'text', text: deliveredText }],
+            source: { kind: 'self-notify', form: 'notice', summary },
             ...replacementTrigger === undefined ? {} : { trigger: replacementTrigger },
           })
         } else {
@@ -873,6 +875,7 @@ export class SelfNotify {
           id: opId,
           mode: 'steer',
           content: [{ type: 'text', text: initialPrompt }],
+          source: { kind: 'self-notify', form: 'notice', summary: boundContextSummary(firstLine(initialPrompt)) },
         })
         sessionId = created.sessionId
       } else {
