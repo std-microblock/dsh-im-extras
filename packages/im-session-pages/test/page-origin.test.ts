@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import { connect as netConnect } from 'node:net'
 import { test } from 'node:test'
-import { startPageOrigin, type RegisteredPageRoute } from '../src/proxy.ts'
+import { startPageOrigin, type ApiDispatch, type RegisteredPageRoute } from '../src/proxy.ts'
 import type { Logger } from '../src/types.ts'
 
 const INDEX = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head>'
@@ -39,6 +39,7 @@ async function origin(
     readIndex?: () => Promise<Response | undefined>
     launchToken?: () => string | undefined
     routes?: () => readonly RegisteredPageRoute[]
+    api?: () => ApiDispatch | undefined
   } = {},
 ) {
   const page = await startPageOrigin({
@@ -47,7 +48,7 @@ async function origin(
     guiHost: '127.0.0.1',
     guiPort,
     publicOrigin: 'http://127.0.0.1:3242',
-    api: () => undefined,
+    api: options.api ?? (() => undefined),
     ...options.readIndex === undefined ? {} : { readIndex: options.readIndex },
     ...options.launchToken === undefined ? {} : { launchToken: options.launchToken },
     ...options.routes === undefined ? {} : { routes: options.routes },
@@ -75,6 +76,49 @@ test('serves Web host index with injected read-only session globals and rewritte
   } finally {
     await page.close()
     await refused.close()
+  }
+})
+
+test('forwards read-only workspace file preview calls while refusing mutations', async () => {
+  const served = await gui(200)
+  const calls: string[] = []
+  const dispatch: ApiDispatch = {
+    peer: 'page-reader',
+    handler: {
+      fetch: async (request) => {
+        calls.push(`${request.method} ${new URL(request.url).pathname} ${await request.text()}`)
+        return Response.json({ ok: true })
+      },
+    },
+  }
+  const page = await origin(served.port, { api: () => dispatch })
+  try {
+    for (const call of ['workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/stat', 'workspaceFiles/list', 'workspaceFiles/search', 'workspaceFiles/changes', 'officeKit/render', 'officeKit/generation']) {
+      const answer = await fetch(`${page.url}/api/${call}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"type":"client-request"}',
+      })
+      assert.equal(answer.status, 200, call)
+    }
+    assert.deepEqual(calls, [
+      'POST /api/workspaceFiles/read {"type":"client-request"}',
+      'POST /api/workspaceFiles/readBytes {"type":"client-request"}',
+      'POST /api/workspaceFiles/stat {"type":"client-request"}',
+      'POST /api/workspaceFiles/list {"type":"client-request"}',
+      'POST /api/workspaceFiles/search {"type":"client-request"}',
+      'POST /api/workspaceFiles/changes {"type":"client-request"}',
+      'POST /api/officeKit/render {"type":"client-request"}',
+      'POST /api/officeKit/generation {"type":"client-request"}',
+    ])
+    for (const call of ['workspaceFiles/delete', 'desktopFiles/open', 'session/prompt', 'im-panel/action']) {
+      const answer = await fetch(`${page.url}/api/${call}`, { method: 'POST', body: '{}' })
+      assert.equal(answer.status, 403, call)
+    }
+    assert.equal(calls.length, 8)
+  } finally {
+    await page.close()
+    await served.close()
   }
 })
 

@@ -51,6 +51,16 @@ export const READ_ONLY_CALLS: ReadonlySet<string> = new Set([
   'session/modelCatalog',
   'workspace/list',
   'workspaces/list',
+  // File previews the GUI opens from a Session's messages and tool results.
+  // Every workspaceFiles method is read-only; officeKit only renders documents.
+  'workspaceFiles/read',
+  'workspaceFiles/readBytes',
+  'workspaceFiles/stat',
+  'workspaceFiles/list',
+  'workspaceFiles/search',
+  'workspaceFiles/changes',
+  'officeKit/render',
+  'officeKit/generation',
 ])
 
 /** Channels whose `mutate` writes purely local viewing preferences (theme, locale, layout). */
