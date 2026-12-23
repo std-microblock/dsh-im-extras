@@ -171,6 +171,7 @@ export interface ImTaskStartLike {
 
 export interface ImTasksLike {
   start(request: ImTaskStartLike): Promise<ImTaskLike>
+  list?(): ImTaskLike[]
   of(session: string): ImTaskLike | undefined
   describe?(worker: string, profile: { followThread?: boolean }): Promise<ImTaskLike>
   relocate?(worker: string, chat: string): Promise<ImTaskLike>

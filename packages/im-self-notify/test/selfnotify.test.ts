@@ -755,6 +755,10 @@ class FakeImTasks implements ImTasksLike {
     this.im = im
   }
 
+  list(): ImTaskLike[] {
+    return [...this.tasks.values()]
+  }
+
   of(sessionId: string): ImTaskLike | undefined {
     return this.tasks.get(sessionId)
   }
@@ -1122,6 +1126,38 @@ test('upsertSession passes explicit output none to tasks.start for a new task se
   assert.equal(tasks!.starts.length, 1)
   assert.equal(tasks!.starts[0]!.output, 'none')
   assert.equal(im.sessionsById.get(created.session)!.output, 'none')
+})
+
+test('output-only upsert finds a legacy task-backed watcher and updates that same session in place', async () => {
+  const { im, tasks, service, mintingSessionId } = fullFixture()
+  const link = await service.link(mintingSessionId)
+  const token = handleOf(link.url)
+  const legacy = await tasks!.start({
+    owner: mintingSessionId,
+    title: 'legacy watcher',
+    brief: 'watch quietly',
+    output: 'summary',
+    placement: { chat: 'lark:bot|oc_main' },
+    meta: { selfNotifyKey: 'legacy-watch' },
+  })
+  const before = im.sessionsById.get(legacy.session)!
+  const deliveriesBefore = im.deliveries.length
+  const sessionsBefore = im.sessionsById.size
+
+  const updated = upsertReceipt(await service.upsertSession({ token, key: 'legacy-watch', output: 'none' }))
+  assert.equal(updated.action, 'moved')
+  assert.equal(updated.session, legacy.session)
+  assert.equal(updated.taskId, legacy.id)
+  assert.equal(im.sessionsById.size, sessionsBefore, 'must not create a replacement watcher session')
+  assert.equal(im.deliveries.length, deliveriesBefore, 'output-only update must not steer or reset the watcher')
+  const after = im.sessionsById.get(legacy.session)!
+  assert.equal(after.output, 'none')
+  assert.equal(after.key, before.key)
+  assert.equal(after.owner, before.owner)
+  assert.equal(after.parent, before.parent)
+  assert.equal(after.chat, before.chat)
+  assert.deepEqual(after.meta, before.meta)
+  assert.deepEqual(after.composition, before.composition)
 })
 
 test('upsertSession moves an existing session across threads, chats, and main timeline', async () => {

@@ -1141,6 +1141,11 @@ export class SelfNotify {
     }
     const fallback = im.sessions.get?.(`self-notify:${key}`)
     if (fallback !== undefined) return { record: fallback, ...stored === undefined ? {} : { stored } }
+    // Earlier task-backed watchers were recorded only on the task (`meta.selfNotifyKey`), not in the
+    // self-notify sessions table. Find them so an output-only upsert updates the same worker in place.
+    const legacyTask = this.deps.tasks?.()?.list?.().find(task => task.meta?.selfNotifyKey === key)
+    const legacyLive = legacyTask === undefined ? undefined : im.sessions.get?.(legacyTask.session)
+    if (legacyLive !== undefined) return { record: legacyLive, ...stored === undefined ? {} : { stored } }
     return undefined
   }
 
