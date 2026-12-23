@@ -62,6 +62,13 @@ import { cardFetch } from './http.ts'
 import { botEdits, FULL_PLATFORM, platformNotes, probePlatform, type CardPlatform } from './platform.ts'
 import { cardElements, CardTreeError, INERT_BUTTON_TOKEN } from './tree.ts'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** A message a card's own script sent back into its session, such as from a button callback. */
+    'im-card': { readonly kind: 'im-card'; readonly form: 'callback' }
+  }
+}
+
 /** Prefix of every card button id: `dsh:card:<cardId>:<token>`. */
 export const CARD_BUTTON_PREFIX = 'dsh:card:'
 
@@ -991,6 +998,7 @@ export class CardService {
           id: deliveryId,
           mode: 'steer',
           content: [{ type: 'text', text: delivery }],
+          source: { kind: 'im-card', form: 'callback' },
           ...context.trigger === undefined ? {} : { trigger: context.trigger },
         })
       } catch (error: unknown) {

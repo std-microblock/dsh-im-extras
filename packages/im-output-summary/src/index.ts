@@ -34,18 +34,20 @@ import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { SummaryConfig } from './config.ts'
 import {
-  deserializeHandle, imOutputSummaryDomain, PersistentStreamHandleStore, RESUME_HANDLE_MAX_AGE_MS,
-  serializeHandle, type ImOutputSummaryDomain, type StoredStreamHandle, type StreamHandleStore,
+  deserializeHandle, imOutputSummaryDomain, PersistentOutputSummaryStore, PersistentStreamHandleStore,
+  RESUME_HANDLE_MAX_AGE_MS, serializeHandle, type ImOutputSummaryDomain, type SilenceStore, type StoredSilence,
+  type StoredStreamHandle, type StreamHandleStore,
 } from './handles.ts'
 import { ProgressSummarizer } from './progress.ts'
-import { SummaryRenderer } from './renderer.ts'
+import { MemorySilenceStore, SummaryRenderer } from './renderer.ts'
 import { applyNoOutputTool, GUIDANCE, GUIDANCE_ORDER, GUIDANCE_SECTION } from './tools.ts'
 import { stopTargetOf } from './view.ts'
 
 export { Config, type Config as SummaryConfig, type FirstOutput, type SummaryLocale } from './config.ts'
 export {
-  deserializeHandle, imOutputSummaryDomain, PersistentStreamHandleStore, RESUME_HANDLE_MAX_AGE_MS,
-  serializeHandle, type ImOutputSummaryDomain, type StoredStreamHandle, type StreamHandleStore,
+  deserializeHandle, imOutputSummaryDomain, PersistentOutputSummaryStore, PersistentStreamHandleStore,
+  RESUME_HANDLE_MAX_AGE_MS, serializeHandle, type ImOutputSummaryDomain, type SilenceStore, type StoredSilence,
+  type StoredStreamHandle, type StreamHandleStore,
 }
 export { stringsOf, type SummaryStrings } from './locale.ts'
 export {
@@ -55,7 +57,8 @@ export {
 export { type ImStreamingMessage, type StreamingPart } from './events.ts'
 export { normalizeSummary, progressPrompt } from './prompt.ts'
 export {
-  SummaryRenderer, SUMMARY_RENDERER_ID, type MessageComposer, type MessageEditor, type StopClick, type SummaryLog,
+  MemorySilenceStore, SummaryRenderer, SUMMARY_RENDERER_ID, type MessageComposer, type MessageEditor, type StopClick,
+  type SummaryLog,
 } from './renderer.ts'
 export { applyNoOutputTool, GUIDANCE, GUIDANCE_ORDER, GUIDANCE_SECTION, NO_OUTPUT_TOOL } from './tools.ts'
 export {
@@ -83,27 +86,40 @@ const UNSILENCE_SOURCES = new Set(['im', 'user'])
 export function apply(ctx: Context, config: SummaryConfig): void {
   const progress = new ProgressSummarizer(ctx, config)
   progress.start()
-  const handles = new PersistentStreamHandleStore(ctx)
-  ctx.effect(async () => {
-    await handles.start()
-    return () => handles.dispose()
-  })
+  // One domain handle owned by one store: it carries both resumable card handles and sticky per-session silences.
+  const store = new PersistentOutputSummaryStore(ctx)
   const renderer = new SummaryRenderer(
     config,
     progress,
     ctx.logger,
     (message, next) => ctx.waterfall('im/streaming-message', message, next),
     () => ctx.get('imAuth') !== undefined,
-    handles,
+    store,
     async (chat, handle, content) => {
       const bot = ctx.im.bot(chat) as { edit?: (h: unknown, c: unknown, opts?: { strategy?: string }) => Promise<unknown> } | undefined
       if (typeof bot?.edit !== 'function') return
       await bot.edit(handle, content, { strategy: 'in-place' })
     },
     ctx.im.markdown,
+    store,
   )
-  ctx.effect(() => () => renderer.dispose())
-  ctx.effect(() => ctx.im.outputs.register(renderer))
+  // Register the renderer only after its store finished loading: a turn that opened while the silence table was still
+  // loading would start visible (and could not be withdrawn by an earlier turn's sticky silence). If the storage
+  // cannot be opened, keep rendering with the in-memory mirrors instead of failing output altogether.
+  ctx.effect(async () => {
+    try {
+      await store.start()
+    } catch (error: unknown) {
+      ctx.logger.warn('IM output summary could not open its store; continuing without persisted handles/silences: %s',
+        String(error))
+    }
+    const unregister = ctx.im.outputs.register(renderer)
+    return async () => {
+      unregister?.()
+      renderer.dispose()
+      await store.dispose()
+    }
+  })
   ctx.on('im/streaming-refresh', (sessionId) => {
     renderer.refresh(sessionId)
   })
@@ -114,13 +130,22 @@ export function apply(ctx: Context, config: SummaryConfig): void {
     if (event.type !== 'user/message') return
     const kind = event.data.source?.kind
     if (typeof kind === 'string' && UNSILENCE_SOURCES.has(kind)) {
+      // Unconditional: a person's message clears sticky silence even when the session is idle (no active turn).
       renderer.unsilence(session.id)
     }
+  })
+  // A reset gives the key a new sessionId; the old generation's silence row would never match again, so drop it.
+  ctx.on('im/session/reset', (record) => {
+    const sessionId = record?.sessionId
+    if (typeof sessionId !== 'string') return
+    void store.forget(sessionId).catch((error: unknown) => {
+      ctx.logger.warn('IM output summary could not forget silence for reset session %s: %s', sessionId, String(error))
+    })
   })
   // When an IM auto-resume plugin gives up after repeated restarts, close any lingering "restarting" card in place.
   ctx.on('im/auto-resume-exhausted' as never, ((event: { sessionId: SessionId; chat?: ImChatKey }) => {
     if (!event?.sessionId || !event.chat) {
-      if (event?.sessionId) handles.clear(event.sessionId)
+      if (event?.sessionId) store.clear(event.sessionId)
       return
     }
     void renderer.abandon(event.sessionId, event.chat, (chat, resumeHandle) =>

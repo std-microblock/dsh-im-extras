@@ -30,27 +30,20 @@ export const GUIDANCE_SECTION = 'tool:no-output'
 
 /** The guidance text: when a turn must call {@link NO_OUTPUT_TOOL} and when it must not. */
 export const GUIDANCE = [
-  '# Staying silent (no_output)',
+  '# 保持静默（no_output）',
   '',
-  'Every turn of this session publishes one message in the chat by itself: the card that opens at its first tool call,',
-  'then your answer. `no_output` turns that off for all remaining steps of the turn — unless a new message from a',
-  'person arrives mid-turn and re-enables output for that message. Automated task updates, scheduled injections and',
-  'agent messages do not re-enable output.',
+  '在启用自动输出（如 `output: summary`）的会话中，每一轮默认会在聊天里发一条消息：第一个工具调用打开的卡片，以及最后你的回答。`no_output` 会关闭该会话的自动输出，而且会持续生效：之后的自动 turn（包括定时/后台唤醒、自动续跑和重启后的 turn）也保持静默，只有真人从 IM 或用户界面发来新消息才重新开启。自动任务更新、定时注入和 agent 消息不会重新开启输出。',
   '',
-  'The rule is about ordering, not about the work: a turn that should leave the chat untouched makes `no_output` its',
-  '**first tool call**. Alone, or in the same batch as the turn\'s other first calls — both are fine, as long as it is',
-  'not behind them. The first tool call is what opens the card, so a later `no_output` still withdraws it, but the chat',
-  'saw it appear and disappear.',
+  '规则取决于调用顺序，而不是工作本身：需要本轮不由自动输出发言时，把 `no_output` 作为**第一个工具调用**（可以单独调用，也可以和本轮其他首个调用同一批发出；但不要排在它们后面）。第一个工具调用会打开卡片，更晚调用虽然仍会撤回卡片，但聊天已经看到它出现又消失。',
   '',
-  'A turn that answers someone, reports a result or asks a question must not call it: that answer is the message the',
-  'person is waiting for. When a silent turn still has to say something, publish it deliberately with `im_send` or',
-  '`im_send_card`.',
+  '正常回答用户、汇报结果或提问的轮次不要调用它：你的最终回答就是通过自动输出发给对方的消息。例外：本轮改用 `im_reply` / `im_send` / `im_send_file` / `im_send_card` 等显式工具承载完整答复或最终交付物（例如跨群 `steer_task`、按用户要求发到另一个 chat、或只发卡片/文件作为最终结果）时，应先调用 `no_output`，再用显式工具只发一次，最终不要再写答复正文；否则系统仍会把最终文本自动发到默认回复会话，造成双发或错投。只是中途进度、补充附件/辅助卡片、之后还会输出最终文字答复的轮次不要调用 `no_output`：让自动最终答复正常发布。`output: none` 的会话必须始终用显式工具发送答复，`no_output` 不是发送渠道。',
 ].join('\n')
 
 /** Reminder returned by `no_output` so the model does not assume later text in the same turn will still be published. */
-const SILENT_NOTE = 'Automatic chat output is disabled for all remaining steps of this turn unless a new message '
-  + 'from a person arrives mid-turn. Automated task updates do not re-enable output. Any text you write will not be '
-  + 'sent to the chat; use im_send or im_send_card if you still need to speak.'
+const SILENT_NOTE = 'Automatic chat output is disabled for the rest of this turn and stays disabled on later '
+  + 'automatic turns (including resumes and restarts) until a new message from a person arrives. Automated task '
+  + 'updates do not re-enable output. Any text you write will not be sent to the chat; use im_reply, im_send, '
+  + 'im_send_file or im_send_card if you still need to speak.'
 
 /** A refused call, as the tool reports it. */
 const errorValue = {
@@ -99,13 +92,18 @@ function render(_args: unknown, value: unknown): ContentBlock[] {
 export function applyNoOutputTool(ctx: Context, im: ImApi, renderer: SummaryRenderer): () => void {
   return ctx.tools.register(defineTool({
     name: NO_OUTPUT_TOOL,
-    description: 'Publish nothing for the rest of this turn: no card, no answer (unless a new message from a person '
-      + 'arrives mid-turn and re-enables output for it; automated task updates do not). The turn\'s first tool call '
-      + 'is what opens the card, so a turn that '
-      + 'must stay out of the chat makes no_output that first call — alone, or in the same batch as the turn\'s other '
-      + 'first calls, but never behind them. Called later it still withdraws the card the turn already showed, but the '
-      + 'chat saw it appear and disappear. A turn with an answer to give never calls it: publish that with im_send or '
-      + 'im_send_card when the turn is meant to speak instead.',
+    description: 'Keep this session silent under automatic output: publish no card and no final answer now, and '
+      + 'keep automatic output disabled on subsequent automatic turns (including scheduled/background wakes, '
+      + 'auto-resumes and restarts) until a new message from a person arrives (mid-turn arrival re-enables output for '
+      + 'that message; automated task updates do not). The turn\'s first tool call is what opens the card, so a turn '
+      + 'that must stay out of the chat makes no_output that first call — alone, or in the same batch as the turn\'s '
+      + 'other first calls, but never behind them. Called later it still withdraws the card the turn already showed, '
+      + 'but the chat saw it appear and disappear. Use it when the complete reply or final deliverable is sent through '
+      + 'explicit tools instead (im_reply, im_send, im_send_file or im_send_card — for example a cross-chat '
+      + 'steer_task, or a card/file that is the final answer): call no_output first, then send once and do not repeat '
+      + 'it as final text. Do not call it on a normal turn whose final answer should be published automatically, or '
+      + 'when the explicit send is only a progress update, supplementary attachment or ancillary card before that '
+      + 'final text answer. output: none sessions always send explicitly; no_output is not a delivery mechanism.',
     parameters: {} satisfies ParameterSchemaSpec,
     output: { schema: output, render },
     execute: async (_args, exec) => {

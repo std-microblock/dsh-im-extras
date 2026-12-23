@@ -10,12 +10,19 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
-import type { ImActivity, ImActivityChange, ImChatKey } from '@deepseek-ai/dsh-im'
+import type { ImActivity, ImActivityChange, ImChatKey, ImDelivery } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import type { Config } from './config.ts'
 import { imAutoResumeDomain, type ImAutoResumeDomain, type RunningMarker } from './domain.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** The continuation request an IM auto-resume service delivered after a Host restart. */
+    'session-auto-resume': { readonly kind: 'session-auto-resume' }
+  }
+}
 
 /** Event emitted when an interrupted session exceeds `maxRetries` within `retryWindowMs` and auto-resume gives up. */
 export interface AutoResumeExhaustedEvent {
@@ -97,10 +104,12 @@ export class ImAutoResumeService {
     const sessionId = activity.session.sessionId
     if (change === 'start') {
       this.continued.add(sessionId)
-      const chat = activity.session.chat ?? activity.trigger?.chat.key
+      const replyChat = activity.replyChat
+      const chat = replyChat ?? activity.trigger?.chat.key ?? activity.session.chat
       const marker: RunningMarker = {
         sessionId,
         ...chat === undefined ? {} : { chat },
+        ...replyChat === undefined ? {} : { replyChat },
         ...activity.trigger?.key === undefined ? {} : { triggerKey: activity.trigger.key },
         turn: activity.turn,
         startedAt: activity.startedAt,
@@ -195,12 +204,15 @@ export class ImAutoResumeService {
     try {
       this.ctx.logger.info('im-auto-resume: resuming session %s (turn %d, attempt %d/%d)',
         sessionId, marker.turn, updatedAttempts.length, this.config.maxRetries)
-      await this.ctx.im.sessions.deliver(sessionId, {
+      const delivery: ImDelivery = {
         id: `auto-resume:${sessionId}:${marker.turn}:${now}`,
         mode: 'followup',
         content: [{ type: 'text', text: this.config.continuationText }],
+        source: { kind: 'session-auto-resume' },
         ...trigger === undefined ? {} : { trigger },
-      })
+        ...marker.replyChat === undefined ? {} : { replyChat: marker.replyChat },
+      }
+      await this.ctx.im.sessions.deliver(sessionId, delivery)
     } catch (error: unknown) {
       this.ctx.logger.warn('im-auto-resume: delivering resume for session %s failed: %s', sessionId, String(error))
       if (!this.stopping) this.forget(sessionId)

@@ -25,7 +25,7 @@ import {
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
-  TASKS_OWNER, type ImTask, type ImTaskDelivery, type ImTaskDescribe, type ImTaskFilter, type ImTaskPlacement,
+  TASKS_OWNER, type ImTask, type ImTaskDelivery, type ImTaskDescribe, type ImTaskFilter, type ImTaskMessageOptions, type ImTaskPlacement,
   type ImTaskPlacer, type ImTaskStart, type ImTasks, type SessionTasksConfig, type TaskRecord,
 } from './api.ts'
 import { imTasksDomain, type ImTasksDomain } from './domain.ts'
@@ -56,17 +56,18 @@ function triggerOf(messages: readonly ImMessage[]): ImMessage {
  * batch arrives together in one inbox entry so an idle worker sees the full routed context in step 1 instead of waking
  * on the first message and receiving the rest as a mid-turn steer.
  */
-function deliveryOf(messages: readonly ImMessage[], header?: string): ImDelivery {
+function deliveryOf(messages: readonly ImMessage[], options?: ImTaskDelivery): ImDelivery {
   const id = messages.length === 1
     ? `message:${messages[0]!.key}`
     : `messages:${messages.map(message => message.key).join(',')}`
   return {
     id,
-    mode: 'steer',
+    mode: options?.mode ?? 'steer',
     content: messages,
     trigger: triggerOf(messages),
     media: true,
-    ...header === undefined ? {} : { header },
+    ...options?.header === undefined ? {} : { header: options.header },
+    ...options?.replyChat === undefined ? {} : { replyChat: options.replyChat },
   }
 }
 
@@ -157,6 +158,7 @@ export class ImTaskHost implements ImTasks {
       await this.im.sessions.deliver(record.sessionId, {
         id: `task:${id}:input`, mode: request.deliveryMode ?? 'steer', content: input,
         ...placement.trigger === undefined ? {} : { trigger: placement.trigger },
+        source: { kind: 'task-input' },
       })
       this.ctx.emit('im/task/started', task)
       return task
@@ -180,7 +182,7 @@ export class ImTaskHost implements ImTasks {
   }
 
   async message(
-    owner: SessionId | string, id: number, text: string, options: { id?: string } = {},
+    owner: SessionId | string, id: number, text: string, options: ImTaskMessageOptions = {},
   ): Promise<ImTask> {
     const task = this.ownedTask(owner, id)
     const body = this.text(text, 'message')
@@ -192,10 +194,14 @@ export class ImTaskHost implements ImTasks {
     }
     await this.save(updated)
     await this.ensureSessionChat(updated)
+    const message = fill(this.strings.steer, { id: task.id, text: body })
     await this.im.sessions.deliver(task.session, {
       id: options.id ?? `task:${task.id}:msg:${seq}`,
-      mode: 'steer',
-      content: [{ type: 'text', text: fill(this.strings.steer, { id: task.id, text: body }) }],
+      mode: options.mode ?? 'steer',
+      content: [{ type: 'text', text: options.header === undefined ? message : `${options.header}\n${message}` }],
+      ...options.trigger === undefined ? {} : { trigger: options.trigger },
+      ...options.replyChat === undefined ? {} : { replyChat: options.replyChat },
+      source: { kind: 'task-message' },
     })
     this.ctx.emit('im/task/updated', updated)
     return updated
@@ -218,6 +224,7 @@ export class ImTaskHost implements ImTasks {
         id: `task:${task.id}:note:${seq}`,
         mode: 'inject',
         content: [{ type: 'text', text: fill(this.strings.note, { id: task.id, title: task.title, note: text }) }],
+        source: { kind: 'task-note' },
       })
     }
     this.ctx.emit('im/task/updated', updated)
@@ -300,11 +307,11 @@ export class ImTaskHost implements ImTasks {
     const batch = dedupeMessages(messages)
     await this.ensureSessionChat(task)
     try {
-      await this.im.sessions.deliver(task.session, deliveryOf(batch, options?.header))
+      await this.im.sessions.deliver(task.session, deliveryOf(batch, options))
     } catch (error: unknown) {
       if (batch.length === 1 || !(error instanceof ImError) || error.code !== 'capacity') throw error
       for (const message of batch) {
-        await this.im.sessions.deliver(task.session, deliveryOf([message], options?.header))
+        await this.im.sessions.deliver(task.session, deliveryOf([message], options))
       }
     }
     return await this.serial(async () => {

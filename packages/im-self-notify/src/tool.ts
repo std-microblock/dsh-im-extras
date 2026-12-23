@@ -23,7 +23,7 @@ const linkValue = {
       description: 'The three POST endpoints unlocked by this link handle.',
       properties: {
         notify: { type: 'string', required: true, description: 'POST text or JSON {"text","summary?","idempotencyKey?"} back into this session.' },
-        upsertSession: { type: 'string', required: true, description: 'POST JSON {"key","prompt?","message?","text?","title?","chat?","thread?","followThread?","summary?","idempotencyKey?"} to create/steer/move a keyed IM session.' },
+        upsertSession: { type: 'string', required: true, description: 'POST JSON {"key","prompt?","message?","text?","title?","chat?","thread?","followThread?","output?","summary?","idempotencyKey?"} to create/steer/move a keyed IM session; `output:"none"` disables automatic publishing (explicit IM tools still send), otherwise pass a registered renderer id or omit to inherit workerOutput.' },
         sendMessage: { type: 'string', required: true, description: 'POST JSON {"text?"|"card?","chat?","thread?","quote?","createThread?","sessionKey?","idempotencyKey?"} to send an IM message or interactive card and receive its messageId/threadId.' },
       },
     },
@@ -50,7 +50,9 @@ export function applySelfNotifyTool(tools: ToolsLike, service: SelfNotify, minIn
       + `${String(seconds)} s); `
       + '(2) `endpoints.upsertSession`: keyed by a stable `key` — if a session exists for `key`, steer `message`/`text` '
       + 'into it, otherwise create a new hosted IM session with `prompt`, with optional `chat`/`thread` (pass `thread: null` '
-      + 'for the main timeline) to place on create or move/transfer an existing session; '
+      + 'for the main timeline) to place on create or move/transfer an existing session; optional `output` sets the '
+      + 'session renderer (`"none"` disables automatic publishing, leaving only explicit tool sends; omitted inherits '
+      + 'workerOutput on create; only `none` or a registered renderer id is accepted); '
       + '(3) `endpoints.sendMessage`: send markdown `text` or an interactive IM card (`card: { path | source, props?, '
       + 'typecheck?, requester? }`) to a chosen `chat`/`thread`, optionally with `createThread: true` to open a new thread '
       + 'on the spot and return `messageId`, `messageKey`, and `threadId` ready to bind into `upsertSession`. '
@@ -81,10 +83,13 @@ export function applySelfNotifyTool(tools: ToolsLike, service: SelfNotify, minIn
             + '1) Notify (`url`): POST plain text or JSON {"text","summary?","idempotencyKey?"}; marked [SELF-NOTIFY] '
             + 'and rate-limited per session. '
             + '2) Upsert session (`endpoints.upsertSession`): POST JSON {"key","prompt?","message?","text?","title?",'
-            + '"chat?","thread?","followThread?","summary?","idempotencyKey?"}. Creates a hosted session with `prompt` '
+            + '"chat?","thread?","followThread?","output?","summary?","idempotencyKey?"}. Creates a hosted session with `prompt` '
             + 'when `key` is new, or steers `message`/`text` (fallback `prompt`) into the existing session; supply `chat` '
             + '(`bot|chatId` or bare `oc_...`) and/or `thread` (`omt_...`, `om_...`, `bot|om_...`, `#seq`, or `null`/"" '
-            + 'for main timeline) to place on create or transfer an existing session. '
+            + 'for main timeline) to place on create or transfer an existing session. `output` must be `"none"` or a '
+            + 'registered output renderer id: `"none"` turns off automatic publishing and leaves only explicit IM tool '
+            + 'sends; omit it to inherit `workerOutput` when creating a session, or supply it to update an existing '
+            + 'session output (takes effect from its next turn). '
             + '3) Send message (`endpoints.sendMessage`): POST JSON {"text?"|"card?","chat?","thread?","quote?",'
             + '"createThread?","sessionKey?","idempotencyKey?"}. `card` accepts {"path"|"source","props?","typecheck?",'
             + '"requester?"}. Set `createThread: true` (alone for a top-level thread root, or with `quote` to open a '

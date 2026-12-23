@@ -2,9 +2,10 @@
  * Temporary link message for turns whose output renderer does not stream its own message.
  *
  * Publishes one clickable link (`⌨️ 正在工作中`) opening the read-only session page when a turn
- * starts, and withdraws it automatically when that turn ends. Turns handled by a streaming
- * renderer (`streamsMessage === true`, such as `dsh-im-output-summary`) skip this fallback so
- * the chat never gets duplicate "working" messages.
+ * starts, and withdraws it automatically when that turn ends. Sessions with `output: none` (turns
+ * that intentionally publish nothing, such as dispatch routers) and turns handled by a streaming
+ * renderer (`streamsMessage === true`, such as `dsh-im-output-summary`) skip this fallback so the
+ * chat never gets duplicate or flash-and-withdraw "working" messages.
  *
  * @module dsh-im-session-pages/link
  */
@@ -103,7 +104,7 @@ export class TriggerLinks {
       return
     }
     if (change !== 'start') return
-    if (this.rendered(activity)) return
+    if (this.handled(activity)) return
     if (this.live.has(activity.session.sessionId)) return
     const trigger = triggerOf(activity)
     if (trigger === undefined) return
@@ -118,9 +119,10 @@ export class TriggerLinks {
     void this.publish(link, trigger)
   }
 
-  private rendered(activity: ImActivityLike): boolean {
+  private handled(activity: ImActivityLike): boolean {
     const output = activity.session.output
-    if (output === undefined || output === 'none') return false
+    if (output === undefined) return false
+    if (output === 'none') return true
     return this.im.outputs?.get(output)?.streamsMessage === true
   }
 

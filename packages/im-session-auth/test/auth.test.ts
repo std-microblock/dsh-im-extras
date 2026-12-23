@@ -326,6 +326,11 @@ test('capability acquire (sync + async pending -> pushEvent + steer), revocation
   assert.equal((h.pushedEvents.at(-1)?.data as any).status, 'granted')
   assert.equal(h.deliveries.at(-1)?.delivery.mode, 'steer')
   assert.equal(h.deliveries.at(-1)?.delivery.trigger?.key, 'lark:test|om_card1')
+  const noticeSource = h.deliveries.at(-1)!.delivery.source
+  assert.equal(noticeSource.kind, 'im-session-auth')
+  assert.equal(noticeSource.form, 'notice')
+  assert.ok(typeof noticeSource.summary === 'string' && noticeSource.summary.length > 0)
+  assert.deepEqual(Object.keys(noticeSource).sort(), ['form', 'kind', 'summary'])
   assert.equal(h.tools.get('demo_secret_tool')!.opts.when({ agent: { session: { id: 'sub-1' } } }), true)
 
   const envContributor = h.execEnvContributors.get('im-session-auth:demo-cap')!

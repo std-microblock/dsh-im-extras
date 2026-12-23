@@ -123,8 +123,12 @@ export function workerPrompt(streams: boolean, context?: WorkerPromptContext): s
     '',
     '【4. 对外发言规则】',
     streams
-      ? '• 你最终输出的回答文本会自动流式发布到你的默认会话中；如果某条消息是通过 `route_messages_to_task` 或 `steer_task` 从其他群跨群转交过来的，请使用 `im_reply` 或 `im_send` 并显式传入那条消息所在的 `chat` key 回复原群。'
-      : '• 当前部署未开启自动文本流发布（output=none），聊天窗口不会自动看到你的直接文本回复，请务必通过 `im_reply` 或 `im_send` 向目标会话答复（省略 `chat` 默认发往当前任务会话，跨会话回复时显式传入 `chat` key）。',
+      ? [
+          '• 对外答复一轮只发一次：默认（同话题、同会话，或带 `<im-routed ... reply-chat="…">` 的转交消息）只输出一份完整最终答复，系统会自动流式发布到本轮回复会话（routed 时以 `reply-chat` 为准）；不要再用 `im_reply` / `im_send` / `im_send_card` 向同一会话重发，也不要在最终文本里复述已显式发过的内容。',
+          '• 若本轮改用显式工具（`im_reply` / `im_send` / `im_send_file` / `im_send_card`）承载完整答复或最终交付物（例如跨群 `steer_task`、用户要求发到别的 chat、或只发文件/卡片作为结果）：必须在第一次对外发送前先调用 `no_output` 关闭自动输出（最好作为本轮第一个工具调用，或与第一次显式发送同一批发出；更晚调用可能先闪出过程卡再撤回；该会话之后的自动 turn 也会继续静默，直到真人发来新消息），然后只显式发一次，最终不要再写答复正文——否则 `output: summary` 仍会把最终文本/过程自动发到默认回复会话，造成双发或错投。',
+          '• 中途进度、补充附件/辅助卡片不是最终答复的替代：这些轮次不要调用 `no_output`，继续在最后输出最终文字答复，让系统自动发布；不要在只发了进度/附件后就结束而不给最终答复。',
+        ].join('\n')
+      : '• 当前部署未开启自动文本流发布（output=none）：聊天窗口不会自动看到你的最终文本，也没有自动过程卡，必须通过 `im_reply` / `im_send`（需要时 `im_send_file` / `im_send_card`）向目标会话答复。普通同话题省略 `chat` 默认发往当前任务会话；跨群或 `steer_task` 转来的消息显式传入目标 `chat` key，带 `<im-routed>` 时发往其 `reply-chat`。显式发送后不用把同一份答复再写进最终文本（它不会被自动发布）。',
     ...threadParentLine,
     '• 链接只能是 GitLab blob、`agent-artifacts` 页面或外部 http(s) 地址；本机路径只写作行内代码（要人打开的文件先放到 `./public-root/<date>/`），否则同事点开是死链。',
     '',

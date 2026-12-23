@@ -9,7 +9,10 @@ import {
   type ImOutputIO, type ImSegment, type ImSourceId, type ImStreamFrameOptions,
 } from '@deepseek-ai/dsh-im'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { apply as applySummary, Config, deserializeHandle, imOutputSummaryDomain, serializeHandle } from '../src/index.ts'
+import {
+  apply as applySummary, Config, deserializeHandle, imOutputSummaryDomain, MemorySilenceStore, serializeHandle,
+  type SilenceStore, type StreamHandleStore,
+} from '../src/index.ts'
 import type { SummaryConfig } from '../src/config.ts'
 import type { ProgressSource } from '../src/progress.ts'
 import type { MessageComposer } from '../src/renderer.ts'
@@ -225,6 +228,8 @@ function turnHarness(options: {
   contribute?: boolean
   first?: ImActivity
   progress?: ProgressSource
+  handles?: StreamHandleStore
+  silences?: SilenceStore
 } = {}) {
   const compose: MessageComposer | undefined = options.contribute === true
     ? (message, next) => (message.hasProcessMessage ? next() : [...next(), pageLine()])
@@ -235,9 +240,10 @@ function turnHarness(options: {
     undefined,
     compose,
     undefined,
-    undefined,
+    options.handles,
     undefined,
     markdownApi,
+    options.silences,
   )
   const { io, streams, sent } = sink()
   const first = options.first ?? activity()
@@ -292,28 +298,37 @@ test('the silencing call is not the tool call the message waits for', async () =
 })
 
 test('a silenced turn that published nothing leaves the chat untouched', async () => {
-  const { renderer, output, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' } })
+  const silences = new MemorySilenceStore()
+  const { renderer, output, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' }, silences })
   assert.equal(await renderer.silence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), true)
   await output.end(activity([text('只更新卡片')], 'done'))
   assert.deepEqual(streams, [])
   assert.deepEqual(sent, [])
 })
 
 test('silencing a turn that already published withdraws its message and posts nothing more', async () => {
-  const { renderer, output, streams, sent } = turnHarness()
+  const silences = new MemorySilenceStore()
+  const { renderer, output, streams, sent } = turnHarness({ silences })
   await settled()
   assert.equal(streams.length, 1)
   assert.equal(await renderer.silence(SESSION), true)
+  assert.equal(silences.isSilenced(SESSION), true)
   assert.deepEqual(streams[0]!.aborted, { recall: true, reason: 'no_output' })
   await output.end(activity([text('只更新卡片')], 'done'))
   assert.equal(streams[0]!.closedWith, undefined)
   assert.deepEqual(sent, [])
 })
 
-test('a silenced turn stays silent when the same turn is recreated, and a newer turn publishes normally', async () => {
-  const { renderer, output, io, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' } })
+test('silence sticks to the session across recreated and newer turns until a person unsilences it', async () => {
+  const silences = new MemorySilenceStore()
+  const { renderer, output, io, streams, sent } = turnHarness({
+    config: { firstOutput: 'first-tool' }, silences,
+  })
   assert.equal(await renderer.silence(SESSION, 1), false)
+  assert.equal(silences.isSilenced(SESSION), true)
   await output.end(activity([], 'done'))
+
   const recreated = renderer.begin(activity([], 'running', undefined, 1), io)
   recreated.update(activity([tool('bash')], 'running', undefined, 1), 'tool')
   await settled()
@@ -321,10 +336,27 @@ test('a silenced turn stays silent when the same turn is recreated, and a newer 
   assert.deepEqual(streams, [])
   assert.deepEqual(sent, [])
 
+  // A newer turn (for example an auto-resume followup) inherits the sticky silence.
   const next = renderer.begin(activity([], 'running', undefined, 2), io)
   next.update(activity([tool('bash')], 'running', undefined, 2), 'tool')
   await settled()
+  await next.end(activity([tool('bash'), text('自动续跑草稿')], 'done', undefined, 2))
+  assert.equal(streams.length, 0)
+  assert.deepEqual(sent, [])
+  assert.equal(silences.isSilenced(SESSION), true)
+
+  // A person's message arrives while the session is idle: unsilence() returns false (no active turn to reopen) but
+  // the sticky flag is still cleared, so the next turn publishes normally.
+  assert.equal(renderer.unsilence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), false)
+
+  const afterHuman = renderer.begin(activity([], 'running', undefined, 3), io)
+  afterHuman.update(activity([tool('bash')], 'running', undefined, 3), 'tool')
+  await settled()
   assert.equal(streams.length, 1)
+  await afterHuman.end(activity([tool('bash'), text('真人消息后的答复')], 'done', undefined, 3))
+  assert.match(textOf(streams[0]!.closedWith), /真人消息后的答复/)
+  assert.deepEqual(sent, [])
 })
 
 test('a streamed turn collapses its process card to the link and sends the answer as a new message', async () => {
@@ -611,6 +643,7 @@ test('dsh:auth-stop button blocks unauthorized clicks with toast and allows auth
   }
 
   applySummary(ctx, config())
+  await settled() // renderer registration follows the async store start
   assert.ok(registeredRenderer)
 
   const streams: any[] = []
@@ -721,6 +754,7 @@ test('summary:stop and legacy dsh:stop match Thread Chat and parent chat, reject
     waterfall: (_name: string, _msg: any, next: () => any) => next(),
   }
   applySummary(ctx, config())
+  await settled() // renderer registration follows the async store start
   const click = async (id: string, chatObj: Partial<ImChat> = threadChatInfo) => {
     for (const fn of listeners.get('im/button') ?? []) {
       await fn({ id, chat: chatObj, user: { id: 'ou_1', name: '甲' } })
@@ -918,14 +952,19 @@ test('serializeHandle and deserializeHandle preserve Thread Chat metadata and to
 })
 
 test('mid-turn unsilence restores output on first-tool turns while hiding prior silenced segments', async () => {
-  const { renderer, output, streams, sent } = turnHarness({ config: { firstOutput: 'first-tool' }, contribute: true })
+  const silences = new MemorySilenceStore()
+  const { renderer, output, streams, sent } = turnHarness({
+    config: { firstOutput: 'first-tool' }, contribute: true, silences,
+  })
   const step1 = [text('第一段误静默文本'), tool(NO_OUTPUT_TOOL)]
   output.update(activity(step1), 'tool')
   assert.equal(await renderer.silence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), true)
   await settled()
   assert.equal(streams.length, 0)
 
   assert.equal(renderer.unsilence(SESSION), true)
+  assert.equal(silences.isSilenced(SESSION), false)
   await settled()
   assert.equal(streams.length, 0)
 
@@ -944,14 +983,17 @@ test('mid-turn unsilence restores output on first-tool turns while hiding prior 
 })
 
 test('mid-turn unsilence opens a fresh stream after an immediate card was recalled, and can be silenced again', async () => {
-  const { renderer, output, streams, sent } = turnHarness()
+  const silences = new MemorySilenceStore()
+  const { renderer, output, streams, sent } = turnHarness({ silences })
   await settled()
   assert.equal(streams.length, 1)
   output.update(activity([text('旧草稿'), tool(NO_OUTPUT_TOOL)]), 'tool')
   assert.equal(await renderer.silence(SESSION), true)
+  assert.equal(silences.isSilenced(SESSION), true)
   assert.deepEqual(streams[0]!.aborted, { recall: true, reason: 'no_output' })
 
   assert.equal(renderer.unsilence(SESSION), true)
+  assert.equal(silences.isSilenced(SESSION), false)
   await settled()
   assert.equal(streams.length, 2)
   assert.equal(streams[0]!.closedWith, undefined)
@@ -961,15 +1003,19 @@ test('mid-turn unsilence opens a fresh stream after an immediate card was recall
   assert.doesNotMatch(textOf(streams[1]!.closedWith), /旧草稿/)
   assert.deepEqual(sent, [])
 
-  const second = turnHarness({ config: { firstOutput: 'first-tool' } })
+  const second = turnHarness({ config: { firstOutput: 'first-tool' }, silences })
   second.output.update(activity([tool(NO_OUTPUT_TOOL)]), 'tool')
   assert.equal(await second.renderer.silence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), true)
   assert.equal(second.renderer.unsilence(SESSION), true)
+  assert.equal(silences.isSilenced(SESSION), false)
   second.output.update(activity([tool(NO_OUTPUT_TOOL), tool(NO_OUTPUT_TOOL)]), 'tool')
   assert.equal(await second.renderer.silence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), true)
   await second.output.end(activity([tool(NO_OUTPUT_TOOL), tool(NO_OUTPUT_TOOL), text('再次静默')], 'done'))
   assert.deepEqual(second.streams, [])
   assert.deepEqual(second.sent, [])
+  assert.equal(silences.isSilenced(SESSION), true)
 })
 
 test('applySummary unsilences on external user/message events only and no_output returns an explicit note', async () => {
@@ -1008,6 +1054,7 @@ test('applySummary unsilences on external user/message events only and no_output
   }
 
   applySummary(ctx, config({ firstOutput: 'first-tool' }))
+  await settled() // renderer registration follows the async store start
   const noOutputTool = registeredTools.get(NO_OUTPUT_TOOL)
   assert.ok(noOutputTool)
 
@@ -1069,6 +1116,7 @@ test('applySummary keeps no_output silencing when automated inputs steer the tur
   }
 
   applySummary(ctx, config({ firstOutput: 'first-tool' }))
+  await settled() // renderer registration follows the async store start
   const { io, sent } = sink()
   const turn = registeredRenderer.begin(activity([]), io)
   turn.update(activity([text('静默前'), tool(NO_OUTPUT_TOOL)]), 'tool')
@@ -1158,4 +1206,262 @@ test('refresh redraws a running card immediately and updates a settled process c
   assert.match(textOf(edited[0]!.content), /后台任务已停止/)
 
   renderer.dispose()
+})
+
+test('inherited silence suppresses later done, error and cancelled turns of the same renderer', async () => {
+  const silences = new MemorySilenceStore()
+  const { renderer, output, streams, sent } = turnHarness({ contribute: true, silences })
+  await settled()
+  assert.equal(streams.length, 1)
+  assert.equal(await renderer.silence(SESSION), true)
+  await output.end(activity([tool('bash'), text('旧答复')], 'done'))
+  assert.deepEqual(sent, [])
+  assert.equal(silences.isSilenced(SESSION), true)
+
+  const cases: Array<[number, ImActivity['status'], string | undefined]> = [
+    [2, 'done', undefined],
+    [3, 'error', 'connection closed'],
+    [4, 'cancelled', undefined],
+  ]
+  for (const [turnNumber, status, error] of cases) {
+    const s = sink()
+    const turn = renderer.begin(activity([text('还在工作')], 'running', undefined, turnNumber), s.io)
+    await settled()
+    assert.deepEqual(s.streams, [], `silent turn ${turnNumber} must not open a stream`)
+    await turn.end(activity([tool('bash'), text('自动输出草稿')], status, error, turnNumber))
+    assert.deepEqual(s.sent, [], `silent ${status} turn ${turnNumber} must not send anything`)
+    assert.deepEqual(s.streams, [])
+  }
+  assert.equal(silences.isSilenced(SESSION), true)
+})
+
+test('a fresh renderer instance sharing the silence store stays silent, including on a new error turn', async () => {
+  const silences = new MemorySilenceStore()
+  const first = turnHarness({ silences })
+  await settled()
+  assert.equal(await first.renderer.silence(SESSION), true)
+  await first.output.end(activity([], 'done'))
+
+  const second = turnHarness({ contribute: true, silences, first: activity([], 'running', undefined, 7) })
+  await settled()
+  assert.deepEqual(second.streams, [])
+  await second.output.end(activity([tool('bash')], 'error', '/home/agent/work: connection closed', 7))
+  assert.deepEqual(second.streams, [])
+  assert.deepEqual(second.sent, [])
+})
+
+test('silence and unsilence take effect with no active turn', async () => {
+  const silences = new MemorySilenceStore()
+  const { renderer, output, io, streams, sent } = turnHarness({ silences })
+  await settled()
+  await output.end(activity([text('第一轮')], 'done'))
+  assert.match(textOf(streams[0]!.closedWith), /第一轮/)
+
+  // Idle silence: no active turn, returns false but persists and blocks the next turn.
+  assert.equal(await renderer.silence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), true)
+  const blocked = renderer.begin(activity([text('不该发')], 'running', undefined, 2), io)
+  await settled()
+  await blocked.end(activity([text('不该发')], 'done', undefined, 2))
+  assert.equal(streams.length, 1)
+  assert.deepEqual(sent, [])
+
+  // Idle unsilence: no active turn, returns false but clears the flag for the next turn.
+  assert.equal(renderer.unsilence(SESSION), false)
+  assert.equal(silences.isSilenced(SESSION), false)
+  const visible = renderer.begin(activity([text('新答复')], 'running', undefined, 3), io)
+  await settled()
+  assert.equal(streams.length, 2)
+  await visible.end(activity([text('新答复')], 'done', undefined, 3))
+  assert.match(textOf(streams[1]!.closedWith), /新答复/)
+  assert.deepEqual(sent, [])
+})
+
+test('a silent turn disposed for restart leaves no handle or restarting card, and abandon stays quiet', async () => {
+  const stored = new Map<string, { chat: ImChatKey; handle: MessageHandle }>()
+  const handleStore: StreamHandleStore = {
+    get: (sid, chat) => stored.get(sid)?.chat === chat ? stored.get(sid)!.handle : undefined,
+    save: (sid, chat, handle) => { stored.set(sid, { chat, handle }) },
+    clear: (sid) => { stored.delete(sid) },
+  }
+  const previousHandle = { parts: [{ id: 'om_old', kind: 'card-inline', time: 1 }] } as unknown as MessageHandle
+  stored.set(SESSION, { chat: CHAT, handle: previousHandle })
+  const silences = new MemorySilenceStore()
+  await silences.silence(SESSION)
+  const renderer = new SummaryRenderer(
+    config(), undefined, undefined, undefined, undefined, handleStore, undefined, markdownApi, silences,
+  )
+  const streamOpens: unknown[] = []
+  const io: ImOutputIO = {
+    chat: CHAT,
+    stream: async (options) => {
+      streamOpens.push(options)
+      throw new Error('a silent turn must not open a stream')
+    },
+    send: async () => { throw new Error('a silent turn must not send') },
+  }
+  const turn = renderer.begin(activity([tool('bash')], 'running', undefined, 2), io)
+  await settled()
+  assert.deepEqual(streamOpens, [])
+  assert.equal(stored.has(SESSION), false) // inherited silence drops the old resume handle
+  await turn.end({ ...activity([tool('bash'), text('自动')], 'cancelled', undefined, 2), disposed: true })
+  assert.equal(stored.has(SESSION), false)
+  assert.deepEqual(streamOpens, [])
+
+  // Even if a stale handle were still present, abandon must not post the exhausted-restart notice.
+  stored.set(SESSION, { chat: CHAT, handle: previousHandle })
+  let openedAbandon = false
+  await renderer.abandon(SESSION, CHAT, async () => { openedAbandon = true; throw new Error('no open') })
+  assert.equal(openedAbandon, false)
+  assert.equal(stored.has(SESSION), false)
+
+  // A turn silenced after it already published also leaves nothing behind on a graceful restart.
+  const liveHandle = { parts: [{ id: 'om_live', kind: 'card-inline', time: 1 }] } as unknown as MessageHandle
+  const streams: FakeStream[] = []
+  const sent2: unknown[] = []
+  let openOptions: any
+  const io2: ImOutputIO = {
+    chat: CHAT,
+    stream: async (options) => {
+      openOptions = options
+      const stream = new FakeStream()
+      streams.push(stream)
+      return stream
+    },
+    send: async (content) => { sent2.push(content); return { status: 'confirmed' } as any },
+  }
+  const renderer2 = new SummaryRenderer(
+    config(), undefined, undefined, undefined, undefined, handleStore, undefined, markdownApi, new MemorySilenceStore(),
+  )
+  const live = renderer2.begin(activity([], 'running', undefined, 1), io2)
+  await settled()
+  assert.equal(streams.length, 1)
+  openOptions?.onOpen?.(liveHandle)
+  assert.equal(stored.get(SESSION)?.handle, liveHandle)
+  assert.equal(await renderer2.silence(SESSION), true)
+  assert.equal(stored.has(SESSION), false)
+  await live.end({ ...activity([text('旧草稿')], 'cancelled', undefined, 1), disposed: true })
+  assert.equal(streams[0]!.closedWith, undefined)
+  assert.equal(stored.has(SESSION), false)
+  assert.deepEqual(sent2, [])
+  await renderer2.abandon(SESSION, CHAT, async () => { throw new Error('no open') })
+})
+
+function applyHarness() {
+  const listeners = new Map<string, ((...args: any[]) => any)[]>()
+  const tools = new Map<string, any>()
+  let registeredRenderer: any
+  const ctx: any = {
+    logger: { info() {}, warn() {}, error() {} },
+    get: () => undefined,
+    im: {
+      markdown: markdownApi,
+      chat: () => undefined,
+      outputs: { register: (r: any) => { registeredRenderer = r; return () => {} } },
+      sessions: {
+        get: (id: string) => id === SESSION ? { sessionId: SESSION, chat: CHAT } : undefined,
+        stop: async () => {},
+      },
+    },
+    on: (name: string, fn: any) => {
+      listeners.set(name, [...listeners.get(name) ?? [], fn])
+      return () => {}
+    },
+    inject: (deps: string[], fn: (scoped: any) => void) => {
+      if (deps.includes('tools')) {
+        fn({
+          effect: (run: () => any) => { run(); return () => {} },
+          tools: { register: (def: any) => { tools.set(def.name, def); return () => {} } },
+        })
+      }
+      return () => {}
+    },
+    effect: (fn: () => any) => { fn(); return () => {} },
+    waterfall: (_name: string, _msg: any, next: () => any) => next(),
+  }
+  applySummary(ctx, config())
+  const emit = (name: string, ...args: any[]) => {
+    for (const fn of listeners.get(name) ?? []) fn(...args)
+  }
+  return {
+    listeners,
+    tools,
+    get renderer(): any { return registeredRenderer },
+    emit,
+    emitSessionEvent: (sourceKind: string, sessionId: SessionId = SESSION) => {
+      emit('session/event', { id: sessionId }, {
+        type: 'user/message', data: { role: 'user', content: [], source: { kind: sourceKind } },
+      })
+    },
+  }
+}
+
+test('applySummary keeps silence when no_output arrives with no active turn and only a human message clears it while idle', async () => {
+  const h = applyHarness()
+  await settled() // renderer registration follows the async store start
+  const noOutput = h.tools.get(NO_OUTPUT_TOOL)
+  const idleResult = await noOutput.execute({}, { agent: { session: { id: SESSION } } })
+  assert.equal(idleResult.status, 'silent')
+  assert.equal(idleResult.withdrawn, false)
+
+  for (const kind of ['session-auto-resume', 'self-notify', 'schedule', 'agent-message']) h.emitSessionEvent(kind)
+  for (const turnNumber of [1, 2]) {
+    const s = sink()
+    const turn = h.renderer.begin(activity([], 'running', undefined, turnNumber), s.io)
+    turn.update(activity([tool('bash')], 'running', undefined, turnNumber), 'tool')
+    await settled()
+    await turn.end(activity([tool('bash'), text('自动输出草稿')], 'done', undefined, turnNumber))
+    assert.deepEqual(s.streams, [], `automated source must not clear sticky silence (turn ${turnNumber})`)
+    assert.deepEqual(s.sent, [])
+  }
+
+  h.emitSessionEvent('im')
+  const s3 = sink()
+  const turn3 = h.renderer.begin(activity([], 'running', undefined, 3), s3.io)
+  turn3.update(activity([tool('bash')], 'running', undefined, 3), 'tool')
+  await settled()
+  assert.equal(s3.streams.length, 1)
+  await turn3.end(activity([tool('bash'), text('真人消息后的答复')], 'done', undefined, 3))
+  assert.deepEqual(s3.sent, [])
+  assert.match(textOf(s3.streams[0]!.closedWith), /真人消息后的答复/)
+
+  // Silence again mid-turn, then clear it with the GUI `user` source while the session is idle.
+  const s4 = sink()
+  const turn4 = h.renderer.begin(activity([], 'running', undefined, 4), s4.io)
+  turn4.update(activity([tool('bash')], 'running', undefined, 4), 'tool')
+  await settled()
+  assert.equal(await h.renderer.silence(SESSION, 4), true)
+  await turn4.end(activity([tool('bash'), text('再次静默草稿')], 'done', undefined, 4))
+  assert.deepEqual(s4.sent, [])
+
+  h.emitSessionEvent('user')
+  const s5 = sink()
+  const turn5 = h.renderer.begin(activity([], 'running', undefined, 5), s5.io)
+  turn5.update(activity([tool('bash')], 'running', undefined, 5), 'tool')
+  await settled()
+  assert.equal(s5.streams.length, 1)
+  await turn5.end(activity([tool('bash'), text('GUI 真人消息后的答复')], 'done', undefined, 5))
+  assert.deepEqual(s5.sent, [])
+  assert.match(textOf(s5.streams[0]!.closedWith), /GUI 真人消息后的答复/)
+})
+
+test('applySummary forgets the old sessionId silence when im/session/reset fires', async () => {
+  const h = applyHarness()
+  await settled() // renderer registration follows the async store start
+  const s1 = sink()
+  const turn = h.renderer.begin(activity([], 'running', undefined, 1), s1.io)
+  await settled()
+  assert.equal(await h.renderer.silence(SESSION, 1), true)
+  await turn.end(activity([], 'done', undefined, 1))
+  assert.deepEqual(s1.sent, [])
+
+  h.emit('im/session/reset', { sessionId: SESSION }, 'user-request')
+  await settled()
+
+  const s2 = sink()
+  const next = h.renderer.begin(activity([], 'running', undefined, 1), s2.io)
+  await settled()
+  assert.equal(s2.streams.length, 1)
+  await next.end(activity([text('重置后的新会话')], 'done', undefined, 1))
+  assert.match(textOf(s2.streams[0]!.closedWith), /重置后的新会话/)
 })

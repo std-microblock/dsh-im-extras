@@ -141,16 +141,17 @@ test('streaming renderers skip separate link messages', async () => {
   assert.deepEqual(published, [])
 })
 
-test('non-streaming renderers, none output, and task first turns still publish links', async () => {
+test('non-streaming renderers and task first turns publish links; none output publishes nothing', async () => {
   const { links, published } = harness({ renderers: [{ id: 'summary', streamsMessage: true }, { id: 'trace' }] })
   links.consider(turn({ sessionId: 's-trace', trigger: message('om_1'), output: 'trace' }), 'start')
   links.consider(turn({ sessionId: 's-none', trigger: message('om_2'), output: 'none' }), 'start')
   const threadChatKey = 'lark:cli_test|omt_9'
   links.consider(turn({ sessionId: 's-task', chat: threadChatKey, parent: 'im-owner' }), 'start')
   await settled()
-  assert.equal(published.length, 3)
-  assert.equal(published[2]!.chat, threadChatKey)
-  assert.equal(published[2]!.options.quote, undefined)
+  assert.equal(published.length, 2)
+  assert.equal(published.some(p => p.options.quote === 'lark:cli_test|om_2'), false)
+  assert.equal(published[1]!.chat, threadChatKey)
+  assert.equal(published[1]!.options.quote, undefined)
 })
 
 test('unwithdrawable chats keep slot occupied; sessions without default chat publish nothing', async () => {

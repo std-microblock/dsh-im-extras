@@ -8,6 +8,17 @@ import type { ImChatKey, ImComposition, ImMessage, ImSessionRecord } from '@deep
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** Initial input admitted into a newly started task worker. */
+    'task-input': { readonly kind: 'task-input' }
+    /** A synthetic owner-to-worker steer or message on an existing task. */
+    'task-message': { readonly kind: 'task-message' }
+    /** A worker note injected into its owner; never wakes the owner. */
+    'task-note': { readonly kind: 'task-note' }
+  }
+}
+
 /** Owner name task-worker sessions are hosted under (`ImSessionRecord.owner`). */
 export const TASKS_OWNER = 'session-tasks'
 
@@ -123,6 +134,27 @@ export interface ImTaskDelivery {
    * say it (the dispatch strategy marks an unaddressed thread follow-up the worker only overhears).
    */
   header?: string
+  /**
+   * Inbox delivery mode into the worker session: `'steer'` (default, interrupts at the next step) or `'followup'`
+   * (queues as its own turn behind any active turn, waking immediately when idle).
+   */
+  mode?: 'steer' | 'followup'
+  /** Reply chat for the turn this batch owns; omitted keeps the worker's default routing. */
+  replyChat?: ImChatKey
+}
+
+/** Optional routing and presentation of an owner-to-worker {@link ImTasks.message}. */
+export interface ImTaskMessageOptions {
+  /** Idempotency key of the synthetic delivery. */
+  id?: string
+  /** Original message the instruction answers, for quote/reply attribution on its turn. */
+  trigger?: ImMessage
+  /** Reply chat for the turn this instruction owns. */
+  replyChat?: ImChatKey
+  /** `steer` joins an active turn; `followup` queues a separate turn. */
+  mode?: 'steer' | 'followup'
+  /** Model-facing preamble placed before the owner's message text. */
+  header?: string
 }
 
 /** The task service (`ctx.imTasks`). */
@@ -136,7 +168,7 @@ export interface ImTasks {
   /** The task whose worker is this session, when it is one. */
   of(session: SessionId): ImTask | undefined
   /** Steer text into the worker of a task the caller owns. */
-  message(owner: SessionId | string, id: number, text: string, options?: { id?: string }): Promise<ImTask>
+  message(owner: SessionId | string, id: number, text: string, options?: ImTaskMessageOptions): Promise<ImTask>
   /** Record the worker's latest note; the owner session reads it in a notice. */
   note(worker: SessionId | string, note: string): Promise<ImTask>
   /** Update the worker's self-profile without injecting a notice into owner sessions. */

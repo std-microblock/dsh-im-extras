@@ -11,9 +11,10 @@ import test from 'node:test'
 import {
   DISPATCHER_CHAT_PREFIX, DispatchHost,
 } from '../src/index.ts'
+import { applyTools } from '../src/tools.ts'
 import { splitKey } from '../src/im.ts'
 import type { PreStepDecisionLike } from '../src/types.ts'
-import { BOT, CHAT_KEY, COMPOSITION, OTHER_KEY, boot, quiet, threadChatOf, type Harness } from './dispatch-fakes.ts'
+import { BOT, CHAT_KEY, COMPOSITION, FakeTools, OTHER_KEY, boot, quiet, threadChatOf, type Harness } from './dispatch-fakes.ts'
 
 const signal = () => new AbortController().signal
 
@@ -361,6 +362,35 @@ test('im/resolve-chat policy: router restrictions, Feishu group parent relaxatio
   await restarted.host.dispose()
 })
 
+test('configured extraChats grants a group task worker write access to another regular group on startup', async () => {
+  // A legacy task worker whose home chat is a regular group (no Thread Chat) cannot reach another group until an
+  // operator grants it explicitly, e.g. a scheduled report task created in one group but posted to another.
+  const harness = boot({ autoThread: false, isolateChats: false, extraChats: { 'im-task:1': [OTHER_KEY] } })
+  await harness.receive('hello', quiet({ chatKey: OTHER_KEY }))
+  await harness.receive('@bot 每日看板巡检')
+  const mainRecord = harness.router(CHAT_KEY)
+  const task = await harness.host.startTask(harness.agent(mainRecord.sessionId), { title: 'Audit', messages: ['#1'] }, 'audit-1')
+  const workerRecord = harness.im.sessions.get(task.session)!
+  assert.equal(workerRecord.sessionId, 'im-task:1')
+  assert.equal(task.chat, CHAT_KEY)
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'write', purpose: 'im_send_card', requested: CHAT_KEY })).key, CHAT_KEY)
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'write', purpose: 'im_send_card', requested: OTHER_KEY })).key, OTHER_KEY)
+  await harness.host.dispose()
+
+  // isolateChats still wins over the configured grant, and a direct chat stays forbidden.
+  const isolated = boot({ autoThread: false, isolateChats: true, extraChats: { 'im-task:1': [OTHER_KEY] } })
+  await isolated.receive('hello', quiet({ chatKey: OTHER_KEY }))
+  await isolated.receive('@bot 每日看板巡检')
+  const isolatedMain = isolated.router(CHAT_KEY)
+  const isolatedTask = await isolated.host.startTask(isolated.agent(isolatedMain.sessionId), { title: 'Audit', messages: ['#1'] }, 'audit-1')
+  const isolatedWorker = isolated.im.sessions.get(isolatedTask.session)!
+  await assert.rejects(
+    isolated.im.resolveChat({ session: isolatedWorker, kind: 'write', purpose: 'im_send_card', requested: OTHER_KEY }),
+    { name: 'ImError', code: 'access' },
+  )
+  await isolated.host.dispose()
+})
+
 test('5-step router guardrail warns on maxRouterSteps, forces wrap-up at +1, and rejects further steps', async () => {
   const harness = boot({ maxRouterSteps: 5 })
   await harness.receive('@bot hello')
@@ -649,6 +679,167 @@ test('exclusive tasks withhold unauthorized thread messages (both rule & Tier-2)
 
   await assert.rejects(
     host.routeToTask(main, task.id, [{ message: pingBob1.message.key }]),
+    { name: 'ImError', code: 'access', message: /exclusive to Alice/ },
+  )
+
+  await host.dispose()
+})
+
+test('routeToTask filters unauthorized senders and handles ambient/mid-turn wakes while blocking stale replays', async () => {
+  const base = boot({ autoThread: false, ambientDebounceMs: 25 })
+  const alice = { id: 'user-1', name: 'Alice', self: false }
+  const bob = { id: 'user-2', name: 'Bob', self: false }
+  const reika = { id: 'user-3', name: 'Reika', self: false }
+  let exclusiveSession = ''
+  const auth = {
+    isExclusive: (sid: string) => sid === exclusiveSession,
+    canInteract: (sid: string, uid: string) => sid !== exclusiveSession || uid === alice.id,
+    aclOf: (sid: string) => sid === exclusiveSession
+      ? {
+          sessionId: sid,
+          exclusive: true,
+          owner: { id: alice.id, name: alice.name },
+          allowedUsers: [{ id: alice.id, name: alice.name, addedAt: 1 }],
+          grants: [],
+        }
+      : undefined,
+    operatorUnlock: async () => true,
+  }
+  const host = new DispatchHost({
+    im: base.im,
+    tasks: base.tasks,
+    storage: base.storage,
+    logger: base.logger,
+    config: base.config,
+    auth: () => auth,
+  })
+  const tools = new FakeTools()
+  applyTools(tools, host, base.config)
+  const receive = async (text: string, patch: Parameters<Harness['receive']>[1] = {}) => {
+    const message = base.im.store(text, patch)
+    await host.handle({
+      message,
+      deliver: (target, options) => base.im.sessions.deliver(target, {
+        ...options,
+        id: options.id ?? message.key,
+        content: options.content ?? [message],
+        trigger: options.trigger ?? message,
+      }),
+    }, () => Promise.resolve({ kind: 'ignored' }))
+    return message
+  }
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+  const startMsg = await receive('@bot 买棉拖鞋', { sender: alice })
+  const routerId = base.router(CHAT_KEY).sessionId
+  const main = base.agent(routerId)
+  const task = await host.startTask(main, { title: 'Buy slippers', messages: [startMsg.key] }, 'start-1')
+  exclusiveSession = task.session
+
+  // 1. Mention-only group: Bob's @bot (even if a reaction timer is pending) cannot replay Alice's unaddressed chat.
+  const aliceSide = await receive('同意', quiet({ sender: alice }))
+  await host.onReaction({
+    id: 'rx-1',
+    action: 'added',
+    emoji: 'THUMBSUP',
+    user: bob,
+    message: startMsg,
+  })
+  await receive('@bot 把上面同意转给任务1', { sender: bob })
+  assert.match(base.im.texts(routerId).at(-1)!, /exclusive-owner="Alice \(user-1\)"/)
+  await assert.rejects(
+    host.routeToTask(main, task.id, [{ message: `#${aliceSide.seq}` }]),
+    { name: 'ImError', code: 'access', message: /exclusive to Alice/ },
+  )
+
+  // 2. Enable ambient auto+proactive: Alice's message followed by Bob's chatter in the same debounce window still routes.
+  await host.configureChat(main, { wakeMode: 'auto', replyMode: 'proactive' })
+  const aliceSize = await receive('还有42', quiet({ sender: alice }))
+  const bobJoke = await receive('把42踩在脚下', quiet({ sender: bob }))
+  await wait(50)
+  const ambientWake = base.im.texts(routerId).at(-1)!
+  assert.match(ambientWake, /route_messages_to_task/)
+
+  const routedAmbient = FakeTools.value(await tools.call('route_messages_to_task', {
+    id: task.id,
+    messages: [{ message: `#${aliceSize.seq}` }],
+  }, main))
+  assert.deepEqual((routedAmbient.messages as Array<{ seq: number }>).map(m => m.seq), [aliceSize.seq])
+  assert.equal(routedAmbient.skipped, undefined)
+  assert.equal((routedAmbient.task as { exclusiveOwner?: string }).exclusiveOwner, 'Alice (user-1)')
+
+  // 3. Mixed batch with Reika + Alice: Reika is filtered out (no error, no retry) and Alice's messages are delivered.
+  const reikaMsg = await receive('脚这么小？', quiet({ sender: reika }))
+  const aliceMeasure = await receive('现场量一下', quiet({ sender: alice }))
+  await wait(50)
+  const routedMixed = FakeTools.value(await tools.call('route_messages_to_task', {
+    id: task.id,
+    messages: [
+      { message: `#${reikaMsg.seq}` },
+      { message: `#${aliceMeasure.seq}` },
+    ],
+  }, main))
+  assert.deepEqual((routedMixed.messages as Array<{ seq: number }>).map(m => m.seq), [aliceMeasure.seq])
+  assert.deepEqual(routedMixed.skipped, [
+    { seq: reikaMsg.seq, from: 'Reika', reason: 'unauthorized sender' },
+  ])
+  const workerTranscript = all(base, task.session)
+  assert.doesNotMatch(workerTranscript, /脚这么小/)
+  assert.match(workerTranscript, /现场量一下/)
+
+  // 4. All-unauthorized batch (including from another chat) still rejects without adding extraChats.
+  await assert.rejects(
+    host.routeToTask(main, task.id, [{ message: `#${bobJoke.seq}` }]),
+    { name: 'ImError', code: 'access', message: /exclusive to Alice/ },
+  )
+  const otherBob = await receive('@bot 跨群起哄', { chatKey: OTHER_KEY, sender: bob })
+  const otherMain = base.agent(base.router(OTHER_KEY).sessionId)
+  await assert.rejects(
+    host.routeToTask(otherMain, task.id, [{ message: `#${otherBob.seq}` }]),
+    { name: 'ImError', code: 'access', message: /exclusive to Alice/ },
+  )
+  assert.equal(base.storage.media.get('im_rules')?.tables.get('task_chats')?.get(task.session), undefined)
+
+  // 5. Pending ambient timer interrupted by Bob's @bot: Alice's pending ambient message still routes, Bob's is skipped.
+  const alicePending = await receive('咖啡 38-39吧', quiet({ sender: alice }))
+  const bobInterrupt = await receive('@bot 买最贵的', { sender: bob })
+  const routedInterrupted = await host.routeToTask(main, task.id, [
+    { message: `#${aliceSide.seq}` },
+    { message: `#${alicePending.seq}` },
+    { message: `#${bobInterrupt.seq}` },
+  ])
+  assert.deepEqual(routedInterrupted.messages.map(m => m.seq), [alicePending.seq])
+  assert.deepEqual(routedInterrupted.skipped, [
+    { seq: bobInterrupt.seq, from: 'Bob', reason: 'unauthorized sender' },
+    { seq: aliceSide.seq, from: 'Alice', reason: 'outside current wake' },
+  ])
+
+  // 6. Mid-turn direct wake from Bob keeps Alice's current-turn direct message routable, and resets step budget;
+  // once the turn ends, Bob cannot replay Alice's older message.
+  const aliceDirect = await receive('@bot 换发货快的', { sender: alice })
+  const directWakeText = base.im.texts(routerId).at(-1)!
+  host.onSessionEvent({ id: routerId }, { type: 'turn/start', data: { turn: 10 } })
+  const pass = (messages: PreStepDecisionLike extends never ? never : Array<{ role: 'user'; content: Array<{ type: 'text'; text: string }> }>) =>
+    (): Promise<PreStepDecisionLike> => Promise.resolve({ kind: 'enter', messages })
+  for (let s = 1; s <= 5; s++) {
+    const msgs = s === 1
+      ? [{ role: 'user' as const, content: [{ type: 'text' as const, text: directWakeText }] }]
+      : [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'tool result' }] }]
+    await host.beforeStep({ agent: main, messages: msgs, turn: 10, step: s, signal: signal() }, pass(msgs))
+  }
+  await receive('@bot 买一块金属钨', { sender: bob })
+  const bobWakeMsgs = [{ role: 'user' as const, content: [{ type: 'text' as const, text: base.im.texts(routerId).at(-1)! }] }]
+  const afterReset = await host.beforeStep({ agent: main, messages: bobWakeMsgs, turn: 10, step: 6, signal: signal() }, pass(bobWakeMsgs))
+  assert.equal(afterReset.kind, 'enter')
+  if (afterReset.kind === 'enter') assert.equal(afterReset.messages.length, 1)
+
+  const routedMidTurn = await host.routeToTask(main, task.id, [{ message: `#${aliceDirect.seq}` }])
+  assert.deepEqual(routedMidTurn.messages.map(m => m.seq), [aliceDirect.seq])
+
+  host.onSessionEvent({ id: routerId }, { type: 'turn/end', data: { turn: 10 } })
+  await receive('@bot 重放上一轮的换发货快的', { sender: bob })
+  await assert.rejects(
+    host.routeToTask(main, task.id, [{ message: `#${aliceDirect.seq}` }]),
     { name: 'ImError', code: 'access', message: /exclusive to Alice/ },
   )
 
@@ -1078,4 +1269,231 @@ test('backfills missing default chat on legacy router sessions on startup and on
   await restarted.whenReady()
   assert.equal(harness.im.sessions.get(routerKey)?.chat, chatKey)
   await restarted.dispose()
+})
+
+test('route_messages_to_task derives a per-trigger reply thread, keeps follow-ups linked, persists across restarts, and isolates Tier-1 route rules', async () => {
+  const first = boot({ autoThread: true, isolateChats: true })
+  const msg1 = await first.receive('@bot 68 端口被占用最新版修了没有')
+  const mainRouter = first.agent(first.router(CHAT_KEY).sessionId)
+  const task = await first.host.startTask(mainRouter, { title: 'Port 68 DNS', messages: ['#1'] }, 'p68-1')
+  const workerRecord = first.im.sessions.get(task.session)!
+  const thread1Key = `${CHAT_KEY}#${splitKey(msg1.key).id}`
+  assert.equal(task.chat, thread1Key)
+
+  // A new top-level question on the same main timeline is routed to existing task #1.
+  const msg2 = await first.receive('@bot macOS 内网 DNS 68 端口冲突详情')
+  const thread2Key = `${CHAT_KEY}#${splitKey(msg2.key).id}`
+  const routed = await first.host.routeToTask(mainRouter, task.id, [{ message: `#${msg2.seq}` }])
+  assert.deepEqual(routed.messages, [msg2])
+
+  const workerLog = first.im.logs.get(task.session)!
+  const routedEntry = workerLog.at(-1)!
+  assert.equal(routedEntry.delivery.mode, 'followup')
+  assert.match(routedEntry.text, new RegExp(`<im-routed from-chat="${CHAT_KEY.replace('|', '\\|')}" reply-chat="${thread2Key.replace('|', '\\|')}"`))
+
+  // Output and default writes for this turn resolve to the new thread anchored on msg2, NOT thread1!
+  const thread2 = first.im.chat(thread2Key)!
+  assert.equal(thread2.ref.type, 'thread')
+  assert.equal(thread2.parent, CHAT_KEY)
+  assert.equal(thread2.rootMessage, msg2.key)
+  assert.equal((await first.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: msg2 })).key, thread2Key)
+  assert.equal((await first.im.resolveChat({ session: workerRecord, kind: 'write', purpose: 'im_send', trigger: msg2 })).key, thread2Key)
+  // Explicit access to the sibling thread stays allowed even under `isolateChats: true`.
+  assert.equal((await first.im.resolveChat({ session: workerRecord, kind: 'read', purpose: 'im_history', requested: thread2Key })).key, thread2Key)
+  // Original trigger still resolves to thread1.
+  assert.equal((await first.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: msg1 })).key, thread1Key)
+
+  // Follow-ups inside the newly derived thread2 carry `<thread-context task="#1">` for the router and support `followThread: true`.
+  await first.receive('@bot 这个什么时候发版', { chat: thread2 })
+  const thread2RouterWake = first.im.logs.get(first.router(thread2Key).sessionId)!.at(-1)!.text
+  assert.match(thread2RouterWake, /<thread-context task="#1" title="Port 68 DNS"/)
+  await first.tasks.describe(task.session, { followThread: true })
+  const unaddressedInThread2 = await first.receive('补充一下我用的是 1.0.18', quiet({ chat: thread2 }))
+  assert.deepEqual(first.outcomes.get(unaddressedInThread2.key), { kind: 'handled', by: 'dispatch', sessions: [task.session] })
+  assert.equal(
+    (await first.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: unaddressedInThread2 })).key,
+    thread2Key,
+  )
+
+  // Tier-1 add_route_rule matches on the main timeline MUST still publish to home thread1 (never hijack into new main-timeline threads).
+  await first.host.addRule(first.worker(task.id), { match: 'im.content.includes("ALERT68")', mode: 'copy', note: 'watch alerts' })
+  const alertMsg = await first.receive('ALERT68 告警通知', quiet())
+  assert.equal(first.host.deliveryCause(task.session, alertMsg.key)?.kind, 'rule')
+  assert.equal(
+    (await first.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: alertMsg })).key,
+    thread1Key,
+  )
+
+  await first.host.dispose()
+
+  // Cold restart: even without in-memory `routedReplyChats` or `deliveries`, persisted `extraChats` keeps msg2 bound to thread2 and alertMsg on thread1.
+  const restarted = boot({ autoThread: true, isolateChats: true }, first.storage.media)
+  restarted.im.registerChat(first.im.chat(CHAT_KEY)!)
+  restarted.im.registerChat(first.im.chat(thread1Key)!)
+  restarted.im.registerChat(thread2)
+  const restoredRouter = await restarted.im.sessions.ensure({
+    key: `${DISPATCHER_CHAT_PREFIX}${CHAT_KEY}`,
+    owner: 'dispatch',
+    composition: COMPOSITION,
+    chat: CHAT_KEY,
+  })
+  const restoredTask = await restarted.tasks.start({
+    owner: restoredRouter.sessionId,
+    title: 'Port 68 DNS',
+    brief: 'reloaded',
+    placement: { chat: thread1Key },
+  })
+  assert.equal(restoredTask.session, task.session)
+  await restarted.host.whenReady()
+  const restoredWorker = restarted.im.sessions.get(restoredTask.session)!
+  assert.equal(
+    (await restarted.im.resolveChat({ session: restoredWorker, kind: 'output', purpose: 'output', trigger: msg2 })).key,
+    thread2Key,
+  )
+  assert.equal(
+    (await restarted.im.resolveChat({ session: restoredWorker, kind: 'output', purpose: 'output', trigger: alertMsg })).key,
+    thread1Key,
+  )
+  await restarted.host.dispose()
+})
+
+test('active worker turn locks default write chat against queued cross-thread followup and chooses steer vs followup by target chat', async () => {
+  const harness = boot({ autoThread: true, isolateChats: false })
+  const msg1 = await harness.receive('@bot 先查第一个问题')
+  const mainRouter = harness.agent(harness.router(CHAT_KEY).sessionId)
+  const task = await harness.host.startTask(mainRouter, { title: 'Shared Worker', messages: ['#1'] }, 'sw-1')
+  const workerRecord = harness.im.sessions.get(task.session)!
+  const thread1Key = `${CHAT_KEY}#${splitKey(msg1.key).id}`
+
+  // Turn 1 starts on thread1.
+  harness.host.onSessionEvent({ id: task.session }, { type: 'turn/start', data: { turn: 1 } })
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: msg1 })).key, thread1Key)
+
+  // While Turn 1 is still running on thread1, a main-timeline msg2 is routed in -> queued as `followup`.
+  const msg2 = await harness.receive('@bot 主群外面又问了一个相关问题')
+  const thread2Key = `${CHAT_KEY}#${splitKey(msg2.key).id}`
+  await harness.host.routeToTask(mainRouter, task.id, [{ message: `#${msg2.seq}` }])
+  assert.equal(harness.im.logs.get(task.session)!.at(-1)!.delivery.mode, 'followup')
+  assert.equal(harness.im.triggers.get(task.session), msg2)
+
+  // Even though `im.triggers` was overwritten by queued msg2, Turn 1 default writes stay locked to thread1.
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'write', purpose: 'im_send', trigger: msg2 })).key, thread1Key)
+
+  // Once Turn 1 finishes and Turn 2 starts for msg2, output & write switch cleanly to thread2.
+  harness.host.onSessionEvent({ id: task.session }, { type: 'turn/end', data: { turn: 1 } })
+  harness.host.onSessionEvent({ id: task.session }, { type: 'turn/start', data: { turn: 2 } })
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: msg2 })).key, thread2Key)
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'write', purpose: 'im_send', trigger: msg2 })).key, thread2Key)
+
+  // While Turn 2 runs on thread2: another message in thread2 uses `steer`, while a message back in thread1 queues as `followup`.
+  const thread2 = harness.im.chat(thread2Key)!
+  const followInThread2 = await harness.receive('@bot 补充 thread2 细节', { chat: thread2 })
+  await harness.host.routeToTask(harness.agent(harness.router(thread2Key).sessionId), task.id, [{ message: `#${followInThread2.seq}` }])
+  assert.equal(harness.im.logs.get(task.session)!.at(-1)!.delivery.mode, 'steer')
+
+  const thread1 = harness.im.chat(thread1Key)!
+  const followInThread1 = await harness.receive('@bot 回到 thread1 追问', { chat: thread1 })
+  await harness.host.routeToTask(harness.agent(harness.router(thread1Key).sessionId), task.id, [{ message: `#${followInThread1.seq}` }])
+  assert.equal(harness.im.logs.get(task.session)!.at(-1)!.delivery.mode, 'followup')
+
+  harness.host.onSessionEvent({ id: task.session }, { type: 'turn/end', data: { turn: 2 } })
+  await harness.host.dispose()
+})
+
+test('cross-group route_messages_to_task routes output to derived thread (thread-capable) or target group (threadless QQ)', async () => {
+  const harness = boot({ autoThread: true, isolateChats: false })
+  await harness.receive('@bot 群 A 调查')
+  const task = await harness.host.startTask(harness.agent(harness.router(CHAT_KEY).sessionId), { title: 'Cross', messages: ['#1'] }, 'cg-1')
+  const workerRecord = harness.im.sessions.get(task.session)!
+
+  // Thread-capable group B -> derives thread under group B.
+  const otherMsg = await harness.receive('@bot 群 B 同样的问题', { chatKey: OTHER_KEY })
+  const otherThreadKey = `${OTHER_KEY}#${splitKey(otherMsg.key).id}`
+  await harness.host.routeToTask(harness.agent(harness.router(OTHER_KEY).sessionId), task.id, [{ message: `#${otherMsg.seq}` }])
+  assert.equal((await harness.im.resolveChat({ session: workerRecord, kind: 'output', purpose: 'output', trigger: otherMsg })).key, otherThreadKey)
+
+  // Threadless platform (QQ): routes output directly to the other QQ group.
+  const qqBot = 'qq:10001'
+  const qq1 = `${qqBot}|grp1`
+  const qq2 = `${qqBot}|grp2`
+  const qm1 = await harness.receive('@bot qq1', {
+    key: `${qqBot}|qm1`,
+    chatKey: qq1,
+    chat: { key: qq1, bot: qqBot, ref: { id: 'grp1', type: 'group' }, source: 'team' },
+  })
+  const qqTask = await harness.host.startTask(harness.agent(harness.router(qq1).sessionId), { title: 'QQ Cross', messages: [qm1.key] }, 'qq-cg')
+  const qqWorker = harness.im.sessions.get(qqTask.session)!
+  const qm2 = await harness.receive('@bot qq2 same topic', {
+    key: `${qqBot}|qm2`,
+    chatKey: qq2,
+    chat: { key: qq2, bot: qqBot, ref: { id: 'grp2', type: 'group' }, source: 'team' },
+  })
+  await harness.host.routeToTask(harness.agent(harness.router(qq2).sessionId), qqTask.id, [{ message: `#${qm2.seq}` }])
+  assert.equal((await harness.im.resolveChat({ session: qqWorker, kind: 'output', purpose: 'output', trigger: qm2 })).key, qq2)
+
+  await harness.host.dispose()
+})
+
+test('resolveChat prefers the turn replyChat over a stale trigger and still enforces chat boundaries', async () => {
+  const harness = boot({ autoThread: true, isolateChats: true, workerOutput: 'summary' })
+  const msg1 = await harness.receive('@bot first turn target')
+  const mainRouter = harness.agent(harness.router(CHAT_KEY).sessionId)
+  const task = await harness.host.startTask(mainRouter, { title: 'Per-turn target', messages: ['#1'] }, 'turn-target')
+  const worker = harness.im.sessions.get(task.session)!
+  const msg2 = await harness.receive('@bot second turn target')
+  const thread2 = (await harness.im.threadChat!(CHAT_KEY, msg2.key))!
+
+  // The turn context is authoritative even though `trigger` still names the previous turn's message.
+  assert.equal(
+    (await harness.im.resolveChat({ session: worker, kind: 'output', purpose: 'output', trigger: msg1, replyChat: thread2.key })).key,
+    thread2.key,
+  )
+  assert.equal(
+    (await harness.im.resolveChat({ session: worker, kind: 'write', purpose: 'im_send', trigger: msg1, replyChat: thread2.key })).key,
+    thread2.key,
+  )
+  // An explicit requested target keeps using the existing authorization path rather than the turn default.
+  const other = await harness.receive('@bot another group', { chatKey: OTHER_KEY })
+  const otherThread = (await harness.im.threadChat!(OTHER_KEY, other.key))!
+  await assert.rejects(
+    harness.im.resolveChat({ session: worker, kind: 'output', purpose: 'output', replyChat: otherThread.key }),
+    /may not reply in chat/,
+  )
+  await harness.host.dispose()
+})
+
+test('steer_task carries trigger, replyChat and steer-or-followup mode for each target turn', async () => {
+  const harness = boot({ autoThread: true, isolateChats: true, workerOutput: 'summary' })
+  const msg1 = await harness.receive('@bot own the first thread')
+  const mainRouter = harness.agent(harness.router(CHAT_KEY).sessionId)
+  const task = await harness.host.startTask(mainRouter, { title: 'Steered target', messages: ['#1'] }, 'steer-target')
+  const worker = harness.im.sessions.get(task.session)!
+  const home = (await harness.im.resolveChat({ session: worker, kind: 'output', purpose: 'output', trigger: msg1 })).key
+
+  // An idle worker steered into a same-group sibling thread answers its next turn there.
+  const msg2 = await harness.receive('@bot sibling follow-up')
+  const thread2 = (await harness.im.threadChat!(CHAT_KEY, msg2.key))!
+  await harness.host.steerTask(mainRouter, task.id, 'please handle this in the sibling thread', thread2.key, 'steer-a')
+  const first = harness.im.logs.get(task.session)!.at(-1)!
+  assert.equal(first.delivery.mode, 'steer')
+  assert.equal(first.delivery.trigger?.key, msg2.key)
+  assert.equal(first.delivery.replyChat, thread2.key)
+  assert.match(first.text, /<im-routed from-chat=/)
+  assert.match(first.text, /reply-chat=/)
+  assert.match(first.text, /no_output/)
+  assert.equal(harness.host.deliveryCause(task.session, first.delivery.id)?.kind, 'dispatch')
+  assert.equal((await harness.im.resolveChat({ session: worker, kind: 'output', purpose: 'output', replyChat: thread2.key })).key, thread2.key)
+  assert.notEqual(thread2.key, home)
+
+  // While that target's turn is active, steering another sibling thread queues a followup instead of hijacking it.
+  harness.host.onSessionEvent({ id: task.session }, { type: 'turn/start', data: { turn: 1 } })
+  const msg3 = await harness.receive('@bot one more sibling follow-up')
+  const thread3 = (await harness.im.threadChat!(CHAT_KEY, msg3.key))!
+  await harness.host.steerTask(mainRouter, task.id, 'separate question for another thread', thread3.key, 'steer-b')
+  const second = harness.im.logs.get(task.session)!.at(-1)!
+  assert.equal(second.delivery.mode, 'followup')
+  assert.equal(second.delivery.replyChat, thread3.key)
+  assert.equal(second.delivery.trigger?.key, msg3.key)
+  assert.equal((await harness.im.resolveChat({ session: worker, kind: 'write', purpose: 'im_send', trigger: msg3, replyChat: thread2.key })).key, thread2.key)
+  await harness.host.dispose()
 })

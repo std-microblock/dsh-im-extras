@@ -161,6 +161,7 @@ test('publish, click, toast, edit, persist, restart, click again, close', async 
   click(finish!)
   await wait(600)
   assert.equal(h.deliveries.length, 1)
+  assert.deepEqual(h.deliveries[0].d.source, { kind: 'im-card', form: 'callback' })
   assert.match(h.deliveries[0].d.content[0].text, /done at 2/)
   assert.match(h.edits.at(-1)!.text, /count 100/, 'state set together with close() is shown')
   const record = h.tables.get('cards')!.get(published.id) as any

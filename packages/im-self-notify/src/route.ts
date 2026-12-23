@@ -161,6 +161,8 @@ function upsertPayloadOf(body: string): ParseResult<Omit<SelfNotifyUpsertSession
   if (!thread.ok) return thread
   const followThread = optionalBoolean(object, 'followThread')
   if (!followThread.ok) return followThread
+  const output = optionalString(object, 'output')
+  if (!output.ok) return output
   const summary = optionalString(object, 'summary')
   if (!summary.ok) return summary
   const idempotencyKey = optionalString(object, 'idempotencyKey')
@@ -177,6 +179,7 @@ function upsertPayloadOf(body: string): ParseResult<Omit<SelfNotifyUpsertSession
       ...chat.value === undefined ? {} : { chat: chat.value },
       ...thread.value === undefined ? {} : { thread: thread.value },
       ...followThread.value === undefined ? {} : { followThread: followThread.value },
+      ...output.value === undefined ? {} : { output: output.value },
       ...summary.value === undefined ? {} : { summary: summary.value },
       ...idempotencyKey.value === undefined ? {} : { idempotencyKey: idempotencyKey.value },
     },

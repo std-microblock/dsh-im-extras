@@ -44,6 +44,7 @@ test('the config gets the shipped defaults and refuses an incomplete composition
     ambientDebounceMs: 3000,
     maxAutoRepliesPerHour: 6,
     isolateChats: false,
+    extraChats: {},
     chronicle: {
       enabled: true,
       reasoningEffort: 'off',

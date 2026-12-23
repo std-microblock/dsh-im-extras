@@ -51,6 +51,7 @@ export interface ImSessionRecordLike {
   owner: string
   chat?: string
   parent?: string
+  ephemeral?: boolean
   output?: string
   meta?: Record<string, unknown>
 }
@@ -66,6 +67,7 @@ export interface ImSessionSpecLike {
   chat?: string
   output?: string
   parent?: string
+  ephemeral?: boolean
   meta?: Record<string, unknown>
 }
 
@@ -135,6 +137,10 @@ export interface ImService {
   }
   readonly store?: {
     touchChat?(chat: ImChatLike): Promise<void>
+  }
+  /** Output renderer registry (`ctx.im.outputs`): the ids a session may name in `spec.output`. */
+  readonly outputs?: {
+    get(id: string): { readonly id: string } | undefined
   }
   readonly sessions: ImSessionsLike
 }

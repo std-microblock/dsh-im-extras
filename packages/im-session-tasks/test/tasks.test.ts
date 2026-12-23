@@ -408,9 +408,17 @@ describe('ImTaskHost describe & shared router ownership', () => {
     await env.host.deliver(task.id, [m1, m2, m1, m3], { header: 'batch-hdr' })
     assert.equal(env.deliveries.length, beforeBatch + 1)
     assert.equal(env.deliveries.at(-1)?.id, 'messages:b1|m1,b1|m2,b1|m3')
+    assert.equal(env.deliveries.at(-1)?.mode, 'steer')
     assert.deepEqual(env.deliveries.at(-1)?.content, [m1, m2, m3])
     assert.equal(env.deliveries.at(-1)?.trigger, m2)
     assert.equal(env.deliveries.at(-1)?.header, 'batch-hdr')
+
+    // Explicit `mode: 'followup'` is forwarded to the session delivery.
+    const beforeFollowup = env.deliveries.length
+    await env.host.deliver(task.id, [m3], { header: 'followup-hdr', mode: 'followup' })
+    assert.equal(env.deliveries.length, beforeFollowup + 1)
+    assert.equal(env.deliveries.at(-1)?.mode, 'followup')
+    assert.equal(env.deliveries.at(-1)?.header, 'followup-hdr')
 
     // Oversized batch falling over maxInputBytes falls back to per-message delivery cleanly.
     const beforeFallback = env.deliveries.length

@@ -6,6 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { h } from '@deepseek-ai/cordis-plugin-im-core'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { boundContextSummary } from '@deepseek-ai/dsh-llm'
 import {
   ImError, type ImActivity, type ImActivityChange, type ImApi, type ImButtonEvent, type ImChatKey,
   type ImCheckEvent, type ImMessageEvent, type ImMessageKey, type ImOutcome, type ImSelectEvent, type ImSessionRecord,
@@ -20,6 +21,13 @@ import type {
 } from './api.ts'
 import { grantKey, imSessionAuthDomain, type ImSessionAuthDomain } from './domain.ts'
 import { applyTools } from './tools.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** An authorization or capability state notice delivered into a session by session-auth. */
+    'im-session-auth': { readonly kind: 'im-session-auth'; readonly form: 'notice'; readonly summary: string }
+  }
+}
 
 /** Minimal structural slice of `dsh-im-card` (`ctx.imCards`). */
 export interface ImCardsLike {
@@ -1571,11 +1579,13 @@ export class SessionAuthHost implements ImSessionAuth {
     messageKey?: ImMessageKey,
   ): Promise<void> {
     const trigger = messageKey === undefined ? undefined : this.im.history?.get?.(messageKey)
+    const summary = boundContextSummary(text.replace(/\s+/g, ' ').trim())
     try {
       await this.im.sessions.deliver(sessionId, {
         id,
         mode,
         content: [{ type: 'text', text }],
+        source: { kind: 'im-session-auth', form: 'notice', summary },
         ...(trigger === undefined ? {} : { trigger }),
       })
     } catch (error) {

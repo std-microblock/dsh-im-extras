@@ -87,6 +87,11 @@ export interface SelfNotifyUpsertSession {
   readonly thread?: string | null
   /** Whether unaddressed replies in the task thread auto-deliver to the worker. */
   readonly followThread?: boolean
+  /**
+   * Output renderer of the managed session: `none` (publish only through explicit IM tools) or the id of a registered
+   * renderer. Omitted inherits `workerOutput` when creating; updating an existing session changes only its `output`.
+   */
+  readonly output?: string
   /** Optional one-line summary for transcript / logs. */
   readonly summary?: string
   /** Optional idempotency key so retries never create or steer twice. */
@@ -424,7 +429,13 @@ export class SelfNotify {
     if (im === undefined) {
       return { ok: false, status: 503, code: 'no-im', message: 'The IM host is not mounted in this deployment.' }
     }
-    return await this.serial(this.upsertChains, key, () => this.upsertSessionSerialized(request, key, link.record, im))
+    const output = this.resolveRequestedOutput(im, request.output)
+    if (!output.ok) return output
+    return await this.serial(
+      this.upsertChains,
+      key,
+      () => this.upsertSessionSerialized(request, key, link.record, im, output.value),
+    )
   }
 
   /**
@@ -610,6 +621,7 @@ export class SelfNotify {
     key: string,
     linkRecord: SelfNotifyLink,
     im: ImService,
+    requestedOutput: string | undefined,
   ): Promise<SelfNotifyUpsertReceipt | SelfNotifyRefusal> {
     const dupKey = request.idempotencyKey === undefined ? undefined : `${key}|${request.idempotencyKey}`
     if (dupKey !== undefined) {
@@ -672,14 +684,40 @@ export class SelfNotify {
         }
       }
 
+      if (requestedOutput !== undefined && requestedOutput !== existing.output) {
+        if (im.sessions.ensure === undefined) {
+          return {
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: 'The IM host cannot update session output in this deployment.',
+          }
+        }
+        const current = im.sessions.get?.(sessionId) ?? existing
+        try {
+          await im.sessions.ensure({
+            key: current.key,
+            owner: current.owner,
+            composition: current.composition,
+            ...current.chat === undefined ? {} : { chat: current.chat },
+            ...current.parent === undefined ? {} : { parent: current.parent },
+            ...current.ephemeral === undefined ? {} : { ephemeral: current.ephemeral },
+            ...current.meta === undefined ? {} : { meta: current.meta },
+            output: requestedOutput,
+          })
+        } catch (error: unknown) {
+          return translateError(error, 'output-update-failed', 'Failed to update the session output.')
+        }
+      }
+
       const steerText = nonEmpty(request.message) ?? nonEmpty(request.text) ?? nonEmpty(request.prompt)
       if (steerText === undefined) {
-        if (!wantsMove && request.followThread === undefined) {
+        if (!wantsMove && request.followThread === undefined && requestedOutput === undefined) {
           return {
             ok: false,
             status: 400,
             code: 'empty',
-            message: 'Provide `message`/`text`/`prompt` to steer, or `chat`/`thread` to move the session.',
+            message: 'Provide `message`/`text`/`prompt` to steer, `chat`/`thread` to move the session, or `output` to change its output renderer.',
           }
         }
         await this.writeSession(key, {
@@ -824,6 +862,7 @@ export class SelfNotify {
     }
 
     const title = nonEmpty(request.title) ?? truncateLine(firstLine(initialPrompt), 80) ?? key
+    const finalOutput = requestedOutput ?? workerSpec.output
     const opId = request.idempotencyKey !== undefined
       ? `self-notify:upsert:${key}:${request.idempotencyKey}`
       : `self-notify:upsert:${key}:${String(now)}:${randomUUID().slice(0, 8)}`
@@ -842,7 +881,7 @@ export class SelfNotify {
           title,
           brief: initialPrompt,
           worker: workerSpec.composition,
-          ...workerSpec.output === undefined ? {} : { output: workerSpec.output },
+          ...finalOutput === undefined ? {} : { output: finalOutput },
           placement: { chat: targetChat },
           id: opId,
           meta: {
@@ -867,7 +906,7 @@ export class SelfNotify {
           owner: 'self-notify',
           composition: workerSpec.composition,
           chat: targetChat,
-          ...workerSpec.output === undefined ? {} : { output: workerSpec.output },
+          ...finalOutput === undefined ? {} : { output: finalOutput },
           ...mintingRecord === undefined ? {} : { parent: mintingRecord.sessionId },
           meta: { selfNotifyKey: key, title },
         })
@@ -1602,6 +1641,25 @@ export class SelfNotify {
       }
     }
     return undefined
+  }
+
+  private resolveRequestedOutput(
+    im: ImService,
+    requested: string | undefined,
+  ): { ok: true; value?: string } | SelfNotifyRefusal {
+    if (requested === undefined) return { ok: true }
+    const output = requested.trim()
+    if (output === 'none' || (output !== '' && im.outputs?.get?.(output) !== undefined)) {
+      return { ok: true, value: output }
+    }
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid-output',
+      message: output === ''
+        ? '`output` must be `none` or the id of a registered output renderer.'
+        : `Unknown output renderer "${output}": pass \`none\` or the id of a registered output renderer.`,
+    }
   }
 
   private resolveTaskOwner(

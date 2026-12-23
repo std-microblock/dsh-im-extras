@@ -11,6 +11,8 @@ import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage
 export interface RunningMarker {
   sessionId: SessionId
   chat?: ImChatKey
+  /** Reply target chat of the interrupted turn, when the host tracks one distinct from the session chat. */
+  replyChat?: ImChatKey
   triggerKey?: ImMessageKey
   turn: number
   startedAt: number
@@ -27,6 +29,7 @@ const storedMessageKey = z.string().transform((value): ImMessageKey => value as 
 const runningMarkerSchema = z.object({
   sessionId: storedSessionId,
   chat: z.exactOptional(storedChatKey),
+  replyChat: z.exactOptional(storedChatKey),
   triggerKey: z.exactOptional(storedMessageKey),
   turn: z.number().int().nonnegative(),
   startedAt: z.number(),

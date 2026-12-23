@@ -166,7 +166,85 @@ test('keeps marker across graceful disposal and resumes with original trigger on
   assert.equal(second.delivered[0]!.sessionId, SESSION)
   assert.equal(second.delivered[0]!.delivery.mode, 'followup')
   assert.equal(second.delivered[0]!.delivery.trigger?.key, TRIGGER_KEY)
+  assert.deepEqual(second.delivered[0]!.delivery.source, { kind: 'session-auto-resume' })
   await second.service.dispose()
+})
+
+test('records activity.replyChat and restores it with the original trigger after restart', async () => {
+  let clock = 200_000
+  const storage = makeMemoryStorage()
+  const SESSION_CHAT = 'lark:app|oc_session_chat' as ImChatKey
+  const REPLY_CHAT = 'lark:app|oc_reply_chat' as ImChatKey
+
+  // Process 1: the host reports a reply chat distinct from both session and trigger chat.
+  const first = makeHarness({ storage, now: () => clock })
+  await first.service.start()
+  const running = {
+    session: { sessionId: SESSION, chat: SESSION_CHAT },
+    replyChat: REPLY_CHAT,
+    turn: 4,
+    status: 'running',
+    segments: [],
+    trigger: first.trigger,
+    startedAt: clock,
+    updatedAt: clock,
+  } as const
+  first.emitActivity(running, 'start')
+  first.emitActivity({
+    ...running,
+    status: 'cancelled',
+    disposed: true,
+    updatedAt: clock + 500,
+  } as any, 'end')
+  await first.service.dispose()
+  const marker = storage.tables.get('running')?.get(SESSION)
+  assert.equal(marker.chat, REPLY_CHAT, 'the reply target chat takes precedence when observing')
+  assert.equal(marker.replyChat, REPLY_CHAT)
+  assert.equal(marker.triggerKey, TRIGGER_KEY)
+
+  // Process 2: resumes with the reply chat, the original trigger, and the automation source.
+  clock += 5_000
+  const second = makeHarness({
+    storage,
+    now: () => clock,
+    events: [
+      { type: 'turn/start', data: { turn: 4 } },
+      { type: 'turn/end', data: { turn: 4, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } },
+    ],
+  })
+  await second.service.start()
+  await settled()
+  assert.equal(second.delivered.length, 1)
+  const delivery = second.delivered[0]!.delivery
+  assert.equal(delivery.replyChat, REPLY_CHAT)
+  assert.equal(delivery.trigger?.key, TRIGGER_KEY)
+  assert.deepEqual(delivery.source, { kind: 'session-auto-resume' })
+  await second.service.dispose()
+})
+
+test('records trigger chat first and session chat last when replyChat is absent', async () => {
+  const storage = makeMemoryStorage()
+  const SESSION_CHAT = 'lark:app|oc_session_chat' as ImChatKey
+  const TRIGGER_CHAT = 'lark:app|oc_trigger_chat' as ImChatKey
+  const TRIGGER = { ...fakeTrigger(), chat: { key: TRIGGER_CHAT } } as unknown as ImMessage
+  const h = makeHarness({ storage })
+  await h.service.start()
+  const base = { turn: 1, status: 'running', segments: [], startedAt: 1, updatedAt: 1 }
+  h.emitActivity({
+    ...base,
+    session: { sessionId: SESSION, chat: SESSION_CHAT },
+    trigger: TRIGGER,
+  }, 'start')
+  const SECOND = 'im-test-session-2' as SessionId
+  h.emitActivity({
+    ...base,
+    session: { sessionId: SECOND, chat: SESSION_CHAT },
+  }, 'start')
+  await h.service.dispose()
+  const withTrigger = storage.tables.get('running')?.get(SESSION)
+  assert.equal(withTrigger.chat, TRIGGER_CHAT)
+  assert.equal(withTrigger.replyChat, undefined)
+  assert.equal(storage.tables.get('running')?.get(SECOND)?.chat, SESSION_CHAT)
 })
 
 test('clears marker on normal completion and does not resume on next start', async () => {

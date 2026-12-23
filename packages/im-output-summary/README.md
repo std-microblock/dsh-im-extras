@@ -40,17 +40,27 @@ before its first tool call delivers its answer as a single message.
 
 ## Staying silent: `no_output`
 
-The `no_output` tool silences the running turn: what it already published is withdrawn and nothing further goes out —
-no progress card, no answer card. It is about ordering, not about the work: a turn that should leave the chat untouched
-makes `no_output` its **first tool call** — alone, or in the same batch as the turn's other first calls; never behind
-them. The first tool call is what opens the card, so a later call still withdraws it, but the chat saw it appear and
-disappear. Anything such a turn must say goes out through `im_send` / `im_send_card`.
+The `no_output` tool silences the session: what the running turn already published is withdrawn and nothing further
+goes out — no progress card, no answer card. The silence is durable and sticky: later automatic turns (scheduled or
+background wakes, auto-resumes, and turns after a restart) stay silent too, until a new message from a person arrives
+through an IM relay or the GUI. Automated deliveries — `self-notify` steering a task, task messages, reactions,
+session-auth notices, card callbacks, scheduled injections, messages from other agents — do not re-enable output.
+It is about ordering, not about the work: a turn that should leave the chat untouched makes `no_output` its **first
+tool call** — alone, or in the same batch as the turn's other first calls; never behind them. The first tool call is
+what opens the card, so a later call still withdraws it, but the chat saw it appear and disappear.
+
+`no_output` is also how a turn chooses explicit delivery instead of automatic output. When the complete answer or
+final deliverable is sent with `im_reply` / `im_send` / `im_send_file` / `im_send_card` (for example a cross-chat
+`steer_task`, or a card/file that is the final result), call `no_output` before the first send, send once, and do not
+repeat the answer as final text. Do not call it on a normal auto-published answer, on progress updates, or for
+supplementary files/cards that precede a final text answer. `output: none` sessions always send explicitly;
+`no_output` is not a delivery mechanism.
 
 The tool is registered when the host has a tool registry, next to a prompt section (`tool:no-output`) telling
 the model when to reach for it. A silenced turn still shows the working reaction: the message is not the only signal.
-If fresh human input (a steered IM message or a GUI user message) enters the same turn after `no_output`, output
-automatically re-enables for the new work while keeping earlier silenced segments hidden. Automated deliveries —
-`self-notify` steering a task, scheduled injections, messages from other agents — do not re-enable a silenced turn.
+If fresh human input (a steered IM message or a GUI user message) arrives after `no_output` — even between turns,
+while idle, or after a restart — it clears the persistent silence and output automatically re-enables for the new
+work while keeping earlier silenced segments hidden.
 
 ## Contributions: `im/streaming-message`
 

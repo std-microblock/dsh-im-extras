@@ -24,6 +24,9 @@ The session strategy of a group-chat bot on the DeepSeek Harness IM host (`dsh-i
 
 The shipped guidance (system-prompt sections) is in Chinese, for a Chinese-speaking bot; replace either text with
 `prompts.main` / `prompts.worker`, or append to it with `ctx.imDispatch.prompt(...)`.
+With `workerOutput != none`, final text is auto-published to the turn's reply chat; guidance tells workers to answer
+once, to call `no_output` before an explicit send that replaces the final answer, and not to call it for progress or
+supplementary sends. With `output: none`, workers always send explicitly to the target chat.
 
 ## Install
 

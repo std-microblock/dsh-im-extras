@@ -408,7 +408,13 @@ export class FakeTasks implements ImTasksLike {
     return [...this.tasks.values()].find(task => task.session === session)
   }
 
-  async message(owner: string, id: number, text: string, options: { id?: string } = {}): Promise<ImTaskLike> {
+  async message(owner: string, id: number, text: string, options: {
+    id?: string
+    trigger?: ImStoredMessage
+    replyChat?: string
+    mode?: 'steer' | 'followup'
+    header?: string
+  } = {}): Promise<ImTaskLike> {
     const ownerRecord = this.im.sessions.get(owner)
     const task = this.tasks.get(id)
     if (ownerRecord === undefined || task === undefined) {
@@ -424,8 +430,10 @@ export class FakeTasks implements ImTasksLike {
     this.tasks.set(id, updated)
     await this.im.sessions.deliver(task.session, {
       id: options.id ?? `task:${id}:steer:${updated.updatedAt}`,
-      mode: 'steer',
-      content: [{ type: 'text', text }],
+      mode: options.mode ?? 'steer',
+      content: [{ type: 'text', text: options.header === undefined ? text : `${options.header}\n${text}` }],
+      ...options.trigger === undefined ? {} : { trigger: options.trigger },
+      ...options.replyChat === undefined ? {} : { replyChat: options.replyChat },
     })
     return updated
   }
@@ -454,7 +462,11 @@ export class FakeTasks implements ImTasksLike {
     return Promise.resolve(updated)
   }
 
-  async deliver(id: number, messages: readonly ImStoredMessage[], options?: { header?: string }): Promise<ImTaskLike> {
+  async deliver(
+    id: number,
+    messages: readonly ImStoredMessage[],
+    options?: { header?: string; mode?: 'steer' | 'followup'; replyChat?: string },
+  ): Promise<ImTaskLike> {
     const task = this.tasks.get(id)
     if (task === undefined) throw new ImError('access', `There is no task #${id}.`)
     if (messages.length === 0) throw new ImError('capacity', 'Deliver at least one message to a task.')
@@ -468,10 +480,11 @@ export class FakeTasks implements ImTasksLike {
     const trigger = [...unique].reverse().find(message => message.addressed) ?? unique[unique.length - 1]!
     await this.im.sessions.deliver(task.session, {
       id: unique.length === 1 ? `message:${unique[0]!.key}` : `messages:${unique.map(m => m.key).join(',')}`,
-      mode: 'steer',
+      mode: options?.mode ?? 'steer',
       content: unique,
       trigger,
       ...options?.header === undefined ? {} : { header: options.header },
+      ...options?.replyChat === undefined ? {} : { replyChat: options.replyChat },
     })
     return task
   }

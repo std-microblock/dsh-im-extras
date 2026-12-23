@@ -670,6 +670,9 @@ class FakeImHost {
       this.sends.push({ chat, content, options })
       return this.recordPublished(chat)
     },
+    outputs: {
+      get: (id: string) => (id === 'summary' || id === 'trace') ? { id } : undefined,
+    },
     sessions: {
       of: (sessionId: string) => this.sessionsById.get(sessionId),
       get: (target: string) => this.resolveSession(target),
@@ -680,7 +683,28 @@ class FakeImHost {
       trigger: (sessionId: string) => this.triggers.get(sessionId),
       ensure: async (spec: ImSessionSpecLike) => {
         const existing = this.sessionsByKey.get(spec.key)
-        if (existing !== undefined) return existing
+        if (existing !== undefined) {
+          if (existing.owner !== spec.owner) {
+            throw Object.assign(
+              new Error(`IM session ${spec.key} belongs to ${existing.owner}, not ${spec.owner}.`),
+              { name: 'ImError', code: 'ownership' },
+            )
+          }
+          const updated: ImHostedRecord = {
+            sessionId: existing.sessionId,
+            key: spec.key,
+            owner: spec.owner,
+            composition: spec.composition,
+            ...spec.chat === undefined ? {} : { chat: spec.chat },
+            ...spec.output === undefined ? {} : { output: spec.output },
+            ...spec.parent === undefined ? {} : { parent: spec.parent },
+            ...spec.ephemeral === undefined ? {} : { ephemeral: spec.ephemeral },
+            ...spec.meta === undefined ? {} : { meta: spec.meta },
+          }
+          this.sessionsById.set(updated.sessionId, updated)
+          this.sessionsByKey.set(updated.key, updated)
+          return updated
+        }
         const sessionId = `im-s-${String(this.nextSessionSeq++)}`
         const created: ImHostedRecord = {
           sessionId,
@@ -688,6 +712,7 @@ class FakeImHost {
           owner: spec.owner,
           ...spec.chat === undefined ? {} : { chat: spec.chat },
           ...spec.parent === undefined ? {} : { parent: spec.parent },
+          ...spec.ephemeral === undefined ? {} : { ephemeral: spec.ephemeral },
           composition: spec.composition,
           ...spec.output === undefined ? {} : { output: spec.output },
           ...spec.meta === undefined ? {} : { meta: spec.meta },
@@ -994,6 +1019,109 @@ test('upsertSession creates a keyed task session in a thread chat with prompt an
   }))
   assert.equal(steeredFallback.action, 'steered')
   assert.equal((im.deliveries.at(-1)!.delivery.content[0] as { text: string }).text, 'Recovered back to 12%')
+})
+
+test('upsertSession creates with output none, updates existing session output without losing its spec, and rejects unknown renderers', async () => {
+  const { im, service, mintingSessionId } = fullFixture({ withTasks: false })
+  const link = await service.link(mintingSessionId)
+  const token = handleOf(link.url)
+
+  // No output on create: inherits workerOutput from imDispatch.
+  const inherited = upsertReceipt(await service.upsertSession({
+    token,
+    key: 'quiet-watch',
+    prompt: 'watch things',
+    chat: 'lark:bot|oc_ops',
+  }))
+  const before = im.sessionsById.get(inherited.session)!
+  assert.equal(before.output, 'summary')
+  assert.equal(before.chat, 'lark:bot|oc_ops')
+  assert.equal(before.owner, 'self-notify')
+  assert.equal(before.key, 'self-notify:quiet-watch')
+  assert.equal(before.parent, mintingSessionId)
+  assert.deepEqual(before.meta, { selfNotifyKey: 'quiet-watch', title: 'watch things' })
+
+  // Existing session: changing only output updates its record through a complete spec, without steering or resetting.
+  const deliveriesBefore = im.deliveries.length
+  const sessionsBefore = im.sessionsById.size
+  const updated = upsertReceipt(await service.upsertSession({ token, key: 'quiet-watch', output: 'none' }))
+  assert.equal(updated.action, 'moved')
+  assert.equal(updated.moved, false)
+  assert.equal(updated.session, inherited.session)
+  assert.equal(im.deliveries.length, deliveriesBefore, 'changing output must not steer or kick the session')
+  assert.equal(im.sessionsById.size, sessionsBefore)
+  const after = im.sessionsById.get(inherited.session)!
+  assert.equal(after.sessionId, before.sessionId)
+  assert.equal(after.output, 'none')
+  assert.equal(after.key, before.key)
+  assert.equal(after.owner, before.owner)
+  assert.equal(after.chat, before.chat)
+  assert.equal(after.parent, before.parent)
+  assert.deepEqual(after.composition, before.composition)
+  assert.deepEqual(after.meta, before.meta)
+
+  // Repeating the same output is idempotent and is not rejected as an empty request.
+  const same = upsertReceipt(await service.upsertSession({ token, key: 'quiet-watch', output: 'none' }))
+  assert.equal(same.action, 'moved')
+  assert.equal(same.session, inherited.session)
+  assert.equal(im.deliveries.length, deliveriesBefore)
+
+  // A registered non-summary renderer id is accepted.
+  const trace = upsertReceipt(await service.upsertSession({ token, key: 'quiet-watch', output: 'trace' }))
+  assert.equal(trace.session, inherited.session)
+  assert.equal(im.sessionsById.get(inherited.session)!.output, 'trace')
+
+  // A message update combined with an output change still steers and keeps placement/metadata/composition.
+  const steered = upsertReceipt(await service.upsertSession({
+    token, key: 'quiet-watch', message: 'keep going', output: 'none',
+  }))
+  assert.equal(steered.action, 'steered')
+  assert.equal(steered.session, inherited.session)
+  const final = im.sessionsById.get(inherited.session)!
+  assert.equal(final.output, 'none')
+  assert.equal(final.chat, before.chat)
+  assert.equal(final.parent, before.parent)
+  assert.deepEqual(final.composition, before.composition)
+  assert.deepEqual(final.meta, before.meta)
+  assert.equal((im.deliveries.at(-1)!.delivery.content[0] as { text: string }).text, 'keep going')
+
+  // Unknown and blank renderer ids are refused before any write, leaving the session intact.
+  const refused = assertRefusal(await service.upsertSession({ token, key: 'quiet-watch', output: 'no-such-renderer' }))
+  assert.equal(refused.status, 400)
+  assert.equal(refused.code, 'invalid-output')
+  assert.equal(im.sessionsById.get(inherited.session)!.output, 'none')
+  const blank = assertRefusal(await service.upsertSession({ token, key: 'quiet-watch', output: '   ' }))
+  assert.equal(blank.status, 400)
+  assert.equal(blank.code, 'invalid-output')
+
+  // Unknown output on a brand-new key never creates a session.
+  const sessionsAfter = im.sessionsById.size
+  const refusedCreate = assertRefusal(await service.upsertSession({
+    token, key: 'new-with-bad-output', prompt: 'should not exist', output: 'bogus',
+  }))
+  assert.equal(refusedCreate.status, 400)
+  assert.equal(im.sessionsById.size, sessionsAfter)
+  assert.equal(im.sessionsByKey.get('self-notify:new-with-bad-output'), undefined)
+
+  // Creating with explicit output none records it instead of inheriting workerOutput.
+  const explicit = upsertReceipt(await service.upsertSession({
+    token, key: 'explicit-quiet', prompt: 'stay quiet', output: 'none',
+  }))
+  assert.equal(im.sessionsById.get(explicit.session)!.output, 'none')
+})
+
+test('upsertSession passes explicit output none to tasks.start for a new task session', async () => {
+  const { im, tasks, service, mintingSessionId } = fullFixture()
+  const link = await service.link(mintingSessionId)
+  const token = handleOf(link.url)
+
+  const created = upsertReceipt(await service.upsertSession({
+    token, key: 'quiet-task', prompt: 'watch the queue', output: 'none',
+  }))
+  assert.equal(created.action, 'created')
+  assert.equal(tasks!.starts.length, 1)
+  assert.equal(tasks!.starts[0]!.output, 'none')
+  assert.equal(im.sessionsById.get(created.session)!.output, 'none')
 })
 
 test('upsertSession moves an existing session across threads, chats, and main timeline', async () => {
@@ -1390,7 +1518,7 @@ test('upsertSession and sendMessage enforce validation, read-only sources, threa
 })
 
 test('HTTP routes serve /sessions/upsert and /messages over real HTTP, validating payloads and rejecting bad subpaths', async () => {
-  const { service, mintingSessionId } = fullFixture()
+  const { service, mintingSessionId, tasks } = fullFixture()
   const route = createSelfNotifyRoute(service, { logger: silent, maxBytes: 4096 })
   const server = createServer((req, res) => { void route.handler(req, res) })
   await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve) })
@@ -1426,12 +1554,14 @@ test('HTTP routes serve /sessions/upsert and /messages over real HTTP, validatin
         chat: sent.chat,
         thread: sent.threadId,
         prompt: 'Start working in the new thread',
+        output: 'none',
       }),
     })
     assert.equal(createRes.status, 200)
     const created = await createRes.json() as SelfNotifyUpsertReceipt
     assert.equal(created.action, 'created')
     assert.equal(created.thread, sent.threadId)
+    assert.equal(tasks!.starts.at(-1)!.output, 'none')
 
     // 3) Steer & move to main timeline (`thread: null`).
     const moveRes = await fetch(upsertUrl, {
@@ -1451,6 +1581,14 @@ test('HTTP routes serve /sessions/upsert and /messages over real HTTP, validatin
 
     // 4) Field type validation, GET 405, unknown subpath 404.
     assert.equal((await fetch(upsertUrl, { method: 'POST', body: JSON.stringify({ key: 'k', followThread: 'yes' }) })).status, 400)
+    assert.equal((await fetch(upsertUrl, { method: 'POST', body: JSON.stringify({ key: 'k', output: 5 }) })).status, 400)
+    const badOutputRes = await fetch(upsertUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'http-job', output: 'not-registered' }),
+    })
+    assert.equal(badOutputRes.status, 400)
+    assert.equal((await badOutputRes.json() as { code?: string }).code, 'invalid-output')
     assert.equal((await fetch(sendUrl, { method: 'POST', body: JSON.stringify({ card: 'not-an-object' }) })).status, 400)
     assert.equal((await fetch(sendUrl, { method: 'POST', body: JSON.stringify({ card: { source: 'x', requester: {} } }) })).status, 400)
     assert.equal((await fetch(upsertUrl)).status, 405)

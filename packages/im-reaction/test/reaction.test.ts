@@ -196,3 +196,14 @@ test('two sessions mark independently', async () => {
   await settled()
   assert.deepEqual(removed.map(r => r.messageId), ['om_2', 'om_1'])
 })
+
+test('prefers trigger chat over session home chat when a cross-thread message triggers a worker turn', async () => {
+  const { reactions, added, logs } = harness()
+  reactions.consider(turn({
+    chat: 'lark:cli_test|oc_123#om_old_thread',
+    trigger: message('om_main_msg'),
+  }), 'start')
+  await settled()
+  assert.deepEqual(added, [{ messageId: 'om_main_msg', emoji: 'Typing' }])
+  assert.match(logs.at(-1)!, /om_main_msg lark:cli_test\|oc_123 Typing/)
+})

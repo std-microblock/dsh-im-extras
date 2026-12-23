@@ -25,7 +25,7 @@ import {
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SummaryConfig } from './config.ts'
 import type { ImStreamingMessage, StreamingPart } from './events.ts'
-import type { StreamHandleStore } from './handles.ts'
+import type { SilenceStore, StreamHandleStore } from './handles.ts'
 import { stringsOf } from './locale.ts'
 import type { ProgressSource } from './progress.ts'
 import { NO_OUTPUT_TOOL } from './tools.ts'
@@ -45,6 +45,26 @@ export type MessageComposer = (message: ImStreamingMessage, next: () => Child[])
 
 /** In-place message editor used to refresh a settled collapsed `process` card when background state changes. */
 export type MessageEditor = (chat: ImChatKey, handle: MessageHandle, content: Element<'message'>) => Promise<void>
+
+/**
+ * Process-local fallback {@link SilenceStore}, used when no persistent store is supplied (unit tests, headless hosts).
+ * Same sticky semantics: a silenced session stays silent for every later turn until `unsilence` is called.
+ */
+export class MemorySilenceStore implements SilenceStore {
+  private readonly silenced = new Set<SessionId>()
+
+  isSilenced(sessionId: SessionId): boolean {
+    return this.silenced.has(sessionId)
+  }
+
+  async silence(sessionId: SessionId): Promise<void> {
+    this.silenced.add(sessionId)
+  }
+
+  async unsilence(sessionId: SessionId): Promise<void> {
+    this.silenced.delete(sessionId)
+  }
+}
 
 /** Maximum number of recent collapsed `process` cards retained for post-turn live status refresh. */
 const MAX_SETTLED_PROCESS_CARDS = 128
@@ -109,10 +129,10 @@ export class SummaryRenderer implements ImOutputRenderer {
   /** The turn this renderer publishes for each session, newest last: what `no_output` and the stop control reach. */
   private readonly turns = new Map<SessionId, SummaryTurn>()
   /**
-   * Turns silenced by `no_output`, kept across turn recreation for the same turn so a stale activity event cannot
-   * bring a silenced turn back as a visible card. Only the latest silenced turn per session is remembered.
+   * Sticky per-session output silence (default: process-local). A session that called `no_output` stays silent on
+   * every later turn and across restarts until a person's input unsilences it.
    */
-  private readonly silencedTurns = new Map<SessionId, number>()
+  private readonly silences: SilenceStore
 
   /**
    * Recent collapsed `process` / `closing` cards retained so post-turn refreshes (e.g. a lingering background job or
@@ -136,6 +156,7 @@ export class SummaryRenderer implements ImOutputRenderer {
    * @param handles - persistent stream handle store across restarts.
    * @param editMessage - optional in-place message editor for refreshing settled `process` cards.
    * @param markdown - markdown parser (`ctx.im.markdown`); defaults to a zero-`<markdown>` plain-text fallback in unit tests.
+   * @param silences - sticky per-session silence store; defaults to a process-local store.
    */
   constructor(
     readonly config: SummaryConfig,
@@ -146,14 +167,18 @@ export class SummaryRenderer implements ImOutputRenderer {
     readonly handles?: StreamHandleStore,
     readonly editMessage?: MessageEditor,
     readonly markdown?: Pick<ImMarkdownApi, 'parse'>,
-  ) {}
+    silences?: SilenceStore,
+  ) {
+    this.silences = silences ?? new MemorySilenceStore()
+  }
 
   begin(activity: ImActivity, io: ImOutputIO): ImTurnOutput {
     const sessionId = activity.session.sessionId
     this.dropSettledCard(sessionId)
-    const silenced = this.silencedTurns.get(sessionId)
-    if (silenced !== undefined && activity.turn > silenced) this.silencedTurns.delete(sessionId)
-    const silent = this.silencedTurns.get(sessionId) === activity.turn
+    const silent = this.silences.isSilenced(sessionId)
+    // A silent turn must not resume an earlier card: it would mark itself as published and could later settle that
+    // card with a restarting/abandoned notice the silenced session never asked to show.
+    if (silent) this.handles?.clear(sessionId)
     const parseMarkdown: ImMarkdownApi['parse'] = this.markdown !== undefined
       ? (source, options) => this.markdown!.parse(source, options)
       : defaultParseMarkdown
@@ -273,6 +298,8 @@ export class SummaryRenderer implements ImOutputRenderer {
     const handle = this.handles?.get(sessionId, chat)
     this.handles?.clear(sessionId)
     if (handle === undefined) return
+    // A silenced session never gets automatic closing text, including the "restarting gave up" notice.
+    if (this.silences.isSilenced(sessionId)) return
     try {
       const stream = await openStream(chat, handle)
       await stream.close(h('message', h('small', stringsOf(this.config.locale).resumeExhausted)))
@@ -283,30 +310,52 @@ export class SummaryRenderer implements ImOutputRenderer {
   }
 
   /**
-   * Silence the turn this renderer is publishing for one session.
+   * Silence automatic output for one session. The silence is sticky: it applies to the rest of the current turn and
+   * to every later turn of that session (including other renderer instances / restarts through a persistent store)
+   * until `unsilence` is called. The optional `turn` only restricts which active turn is withdrawn now; persistence
+   * is unconditional, so a call without a tracked active turn still takes effect on the next turn.
    * @param sessionId - the hosted session.
+   * @param turn - compatibility with callers that name the turn they mean; only the active turn with this number is
+   *   withdrawn immediately.
    * @returns whether a message the turn already published was withdrawn; `false` when nothing was published or no
-   *   turn of that session is running here.
+   *   matching turn is running here (the session is silent regardless).
    */
   async silence(sessionId: SessionId, turn?: number): Promise<boolean> {
+    const persisting = (async () => {
+      try {
+        await this.silences.silence(sessionId)
+      } catch (error: unknown) {
+        // A custom store must not break `no_output`: log and stay silent from here on.
+        this.logger?.warn('IM output summary could not persist silence for session %s: %s', sessionId, String(error))
+      }
+    })()
     const active = this.turns.get(sessionId)
-    const target = turn ?? active?.turn
-    if (target !== undefined) this.silencedTurns.set(sessionId, target)
-    if (active === undefined || (turn !== undefined && active.turn !== turn)) return false
-    return await active.silence()
+    // Withdraw the live card immediately; still wait for the durable put before reporting `no_output` as done.
+    const withdrawn = active === undefined || (turn !== undefined && active.turn !== turn)
+      ? false
+      : await active.silence()
+    await persisting
+    return withdrawn
   }
 
   /**
-   * Re-enable output on a silenced turn after a new external input (such as a steered IM message) arrives mid-turn.
+   * Clear a session's sticky silence after a person's input arrives — whether a turn is running or the session is
+   * idle. A silenced active turn is re-enabled and its answer becomes visible again; with no active turn only the
+   * persistent flag is cleared, so the next turn publishes normally.
    * @param sessionId - the hosted session.
-   * @returns whether an active silenced turn was re-enabled.
+   * @returns whether an active silenced turn was re-enabled (`false` when idle or already visible).
    */
   unsilence(sessionId: SessionId): boolean {
+    try {
+      void this.silences.unsilence(sessionId).catch((error: unknown) => {
+        this.logger?.warn('IM output summary could not clear silence for session %s: %s', sessionId, String(error))
+      })
+    } catch (error: unknown) {
+      this.logger?.warn('IM output summary could not clear silence for session %s: %s', sessionId, String(error))
+    }
     const turn = this.turns.get(sessionId)
     if (turn === undefined) return false
-    const reenabled = turn.unsilence()
-    if (reenabled && this.silencedTurns.get(sessionId) === turn.turn) this.silencedTurns.delete(sessionId)
-    return reenabled
+    return turn.unsilence()
   }
 
   /**
@@ -383,7 +432,8 @@ class SummaryTurn implements ImTurnOutput {
   ) {
     this.latest = activity
     this.silent = silentInitially
-    this.resumeHandle = this.handles?.get(activity.session.sessionId, io.chat)
+    // Inherited silence never resumes an earlier turn's card (see SummaryRenderer.begin).
+    this.resumeHandle = silentInitially ? undefined : this.handles?.get(activity.session.sessionId, io.chat)
     if (this.resumeHandle !== undefined) {
       this.published = true
       this.logger?.info('IM output summary resumes persisted card %s for session %s in %s',

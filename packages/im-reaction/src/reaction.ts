@@ -92,7 +92,7 @@ export class TriggerReactions {
     }
     if (change !== 'start') return
     if (activity.trigger === undefined) return
-    const chat = activity.session.chat ?? activity.trigger.chat.key
+    const chat = activity.trigger.chat.key || (activity.session.chat ?? activity.trigger.chat.key)
     const running = this.marked.get(activity.session.sessionId)
     if (running !== undefined && running.turn === activity.turn) return
     const mark: Mark = {

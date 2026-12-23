@@ -172,6 +172,12 @@ export interface DispatchConfig {
    * history belonging to its own bound chat(s). Direct/private chats are always isolated regardless of this flag.
    */
   isolateChats: boolean
+  /**
+   * Extra chats granted to specific task worker sessions on startup (`sessionId` → chat keys). Merged with the
+   * extra chats persisted when a message from another chat is explicitly routed to a task; the same safety checks
+   * apply (ignored when `isolateChats` is on, for direct chats, or for topic-mode thread workers).
+   */
+  extraChats: Record<string, string[]>
   /** Prefix-cached cross-chat Chronicle configuration. */
   chronicle: ChronicleConfig
 }

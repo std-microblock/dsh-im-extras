@@ -135,6 +135,8 @@ export interface ImResolveChatRequestLike {
   readonly purpose: string
   readonly requested?: string
   readonly trigger?: ImStoredMessage
+  /** Reply chat of the delivery that owns the current turn (set by the IM host). */
+  readonly replyChat?: string
 }
 
 /** The slice of `ImSessions` this plugin reads. */
@@ -143,6 +145,8 @@ export interface ImSessionsLike {
   of?(sessionId: string): ImSessionRecordLike | undefined
   /** The message whose delivery started the session's current turn. */
   trigger?(sessionId: string): ImMessageLike | undefined
+  /** Reply chat of the delivery that owns the current turn. */
+  replyChat?(sessionId: string): string | undefined
 }
 
 /** One platform bot, as far as this plugin reads it. */
@@ -363,9 +367,13 @@ export interface ImDeliveryLike {
   mode: 'steer' | 'followup' | 'inject'
   content: readonly ContentBlockLike[] | readonly ImStoredMessage[]
   trigger?: ImStoredMessage
+  /** Reply chat of the turn this delivery starts or steers, already authorized by the dispatch host. */
+  replyChat?: string
   media?: boolean
   /** Envelope text placed before the formatted messages (`ImDelivery.header`). */
   header?: string
+  /** Producer attribution for messages that did not come from a person typing in the chat. */
+  source?: { readonly kind: string }
 }
 
 /** Read side of the message store (`ImHistory`), addressed by per-chat sequence numbers. */
@@ -427,6 +435,7 @@ export interface DispatchIm {
     deliver(target: string, delivery: ImDeliveryLike): Promise<void>
     agent?(target: string): Promise<{ session: LiveSessionLike }>
     trigger?(sessionId: string): ImStoredMessage | undefined
+    replyChat?(sessionId: string): string | undefined
   }
   readonly history: ImHistoryLike
   chat?(chat: string): ImChatLike | undefined
@@ -529,11 +538,21 @@ export interface ImTasksLike {
   list(filter?: { owner?: string; chat?: string }): ImTaskLike[]
   get(id: number): ImTaskLike | undefined
   of(session: string): ImTaskLike | undefined
-  message(owner: string, id: number, text: string, options?: { id?: string }): Promise<ImTaskLike>
+  message(owner: string, id: number, text: string, options?: {
+    id?: string
+    trigger?: ImStoredMessage
+    replyChat?: string
+    mode?: 'steer' | 'followup'
+    header?: string
+  }): Promise<ImTaskLike>
   note(worker: string, note: string): Promise<ImTaskLike>
   describe?(worker: string, profile: ImTaskDescribeLike): Promise<ImTaskLike>
   /** Deliver messages to a task's worker as follow-ups, once per message key, with `options.header` read first. */
-  deliver(id: number, messages: readonly ImStoredMessage[], options?: { header?: string }): Promise<ImTaskLike>
+  deliver(
+    id: number,
+    messages: readonly ImStoredMessage[],
+    options?: { header?: string; mode?: 'steer' | 'followup'; replyChat?: string },
+  ): Promise<ImTaskLike>
 }
 
 // ---------------------------------------------------------------------------------------------------------------

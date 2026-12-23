@@ -183,6 +183,16 @@ export const taskListOutput = {
   }, errorValue],
 } as const satisfies ValueSpec
 
+export const skippedMessageValue = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    seq: { type: 'integer', required: true, description: 'Transcript number of the omitted message.' },
+    from: { type: 'string', required: true, description: 'Sender display name, or its platform id.' },
+    reason: { type: 'string', required: true, description: 'Why the message was omitted.' },
+  },
+} as const satisfies ValueSpec
+
 export const routedOutput = {
   oneOf: [{
     type: 'object',
@@ -190,6 +200,11 @@ export const routedOutput = {
     properties: {
       task: { ...taskValue, required: true },
       messages: { type: 'array', items: messageValue, required: true },
+      skipped: {
+        type: 'array',
+        items: skippedMessageValue,
+        description: 'Messages automatically omitted because the target task is exclusive to other users or cannot accept older messages under an unauthorized trigger.',
+      },
     },
   }, errorValue],
 } as const satisfies ValueSpec
@@ -336,7 +351,9 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
     tools.register(defineTool<{ id: number; messages: { chat?: string; message: string }[] }>({
       name: 'route_messages_to_task',
       description: 'Deliver messages to an existing task (in this chat or another chat for cross-group continuity). '
-        + 'Its worker receives each message and gains read+reply access to that chat. Deduplicated by message key.',
+        + 'Its worker receives each message and gains read+reply access to that chat. Deduplicated by message key. '
+        + 'For exclusive tasks, messages from unauthorized users are automatically filtered out and only authorized '
+        + 'messages are delivered (no retry or create_task needed unless no authorized messages remain).',
       parameters: {
         id: { type: 'integer', required: true, description: 'Task number from create_task, list_tasks, or <tasks-snapshot>/<tasks-delta>.' },
         messages: {
@@ -362,7 +379,11 @@ export function applyTools(tools: ToolsLike, host: DispatchHost, config: Dispatc
       output: { schema: routedOutput, render },
       execute: (args, exec) => run(async () => {
         const routed = await host.routeToTask(caller(exec), args.id, args.messages)
-        return { task: taskView(routed.task), messages: routed.messages.map(messageView) }
+        return {
+          task: taskView(routed.task, host.aclOfSession(routed.task.session)),
+          messages: routed.messages.map(messageView),
+          ...routed.skipped === undefined || routed.skipped.length === 0 ? {} : { skipped: routed.skipped },
+        }
       }),
     }))
   }
